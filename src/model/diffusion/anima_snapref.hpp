@@ -1,0 +1,356 @@
+#ifndef __SD_MODEL_DIFFUSION_ANIMA_SNAPREF_HPP__
+#define __SD_MODEL_DIFFUSION_ANIMA_SNAPREF_HPP__
+
+// SnapRef (https://github.com/ArcAnima/SnapRef) for Anima: a one-image reference adapter.
+//
+// Ported to C++ / ggml from the SnapRef ComfyUI node (comfyui_nodes/snapref/__init__.py and simple.py,
+// commit 17f91ee), Copyright ArcAnima, licensed under the Apache License 2.0 (see LICENSE-SnapRef).
+// Changes from the original: rewritten in C++ for stable-diffusion.cpp; Character & Style / Character modes with
+// one or more pictures of one character only (no Style, Mix or two-character branches, no ref_guidance); the LoRA
+// matrices can be held as Q8_0; the reference K/V are kept in sd.cpp's runner cache as F16.
+//
+// The reference image is run once through the DiT with the adapter's "ref" LoRA at t = 0 (and the mode
+// embedding added to the timestep embedding); the self-attention K/V of every block are kept. While sampling,
+// the target tokens attend to [reference K/V ; their own K/V] and the adapter's "tgt" LoRA is on.
+// This file reads the adapter (anima_ref_kv/1 safetensors) and holds its LoRA matrices.
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml.h"
+#include "json.hpp"
+
+#include "core/util.h"
+
+namespace Anima {
+
+    struct SnapRefLora {
+        ggml_tensor* down = nullptr;  // ne = [in, rank]
+        ggml_tensor* up   = nullptr;  // ne = [rank, out]
+        float scale       = 1.f;      // alpha / rank
+    };
+
+    // The LoRA of one stream on one transformer block (missing entries stay empty).
+    struct SnapRefBlockLora {
+        SnapRefLora self_q, self_k, self_v, self_o, cross_q, cross_o, mlp1, mlp2;
+    };
+
+    // How a self-attention layer uses the reference this call.
+    struct SnapRefAttention {
+        enum class Mode { NONE,
+                          RECORD,
+                          ATTEND };
+        Mode mode = Mode::NONE;
+        std::string name;                  // cache prefix; the layer appends ".<block>.k" / ".v"
+        std::vector<int64_t> ref_lengths;     // ATTEND: tokens of every cached reference, in order
+        std::vector<std::string> ref_names;  // ATTEND: cache prefix of every reference, in order
+        ggml_type type     = GGML_TYPE_F16;
+        ggml_tensor* mask  = nullptr;  // ATTEND: additive key bias [n_kv, 1] (log strength on the reference keys), or null
+    };
+
+    struct SnapRefBlockState {
+        const SnapRefBlockLora* lora = nullptr;
+        const SnapRefAttention* attn = nullptr;
+        int block                    = 0;
+    };
+
+    __STATIC_INLINE__ ggml_tensor* snapref_lora(ggml_context* ctx, const SnapRefLora* lora, ggml_tensor* x, ggml_tensor* out) {
+        if (lora == nullptr || lora->down == nullptr) {
+            return out;
+        }
+        auto h = ggml_mul_mat(ctx, lora->down, x);
+        h      = ggml_mul_mat(ctx, lora->up, h);
+        if (lora->scale != 1.f) {
+            h = ggml_scale(ctx, h, lora->scale);
+        }
+        return ggml_add(ctx, out, h);
+    }
+
+    // Reads the matrices one tensor at a time from the safetensors file (never the whole file), so the large
+    // reference LoRA can be loaded for the reference pass and dropped right after it.
+    class SnapRefAdapter {
+    public:
+        struct Entry {
+            std::string dtype;
+            std::vector<int64_t> shape;
+            uint64_t begin = 0, end = 0;
+        };
+
+        std::string path;
+        nlohmann::json meta;
+        int ref_t = 10;
+        std::vector<std::string> modes;
+        std::map<std::string, Entry> entries;
+        uint64_t data_start = 0;
+
+        bool open(const std::string& file) {
+            path = file;
+            std::ifstream in(file, std::ios::binary);
+            if (!in) {
+                LOG_ERROR("SnapRef: cannot open %s", file.c_str());
+                return false;
+            }
+            uint64_t header_size = 0;
+            in.read(reinterpret_cast<char*>(&header_size), 8);
+            if (!in || header_size == 0 || header_size > (64ull << 20)) {
+                LOG_ERROR("SnapRef: %s is not a safetensors file", file.c_str());
+                return false;
+            }
+            std::string header(header_size, '\0');
+            in.read(header.data(), header_size);
+            if (!in) {
+                LOG_ERROR("SnapRef: %s is truncated", file.c_str());
+                return false;
+            }
+            data_start = 8 + header_size;
+            nlohmann::json j;
+            try {
+                j = nlohmann::json::parse(header);
+            } catch (const std::exception& e) {
+                LOG_ERROR("SnapRef: bad safetensors header in %s: %s", file.c_str(), e.what());
+                return false;
+            }
+            std::string meta_text;
+            if (j.contains("__metadata__")) {
+                const auto& md = j["__metadata__"];
+                if (md.contains("snapref")) {
+                    meta_text = md["snapref"].get<std::string>();
+                } else if (md.contains("anima_ref_kv")) {
+                    meta_text = md["anima_ref_kv"].get<std::string>();
+                }
+            }
+            try {
+                meta = meta_text.empty() ? nlohmann::json::object() : nlohmann::json::parse(meta_text);
+            } catch (const std::exception&) {
+                meta = nlohmann::json::object();
+            }
+            if (meta.value("format", std::string()) != "anima_ref_kv/1") {
+                LOG_ERROR("SnapRef: %s is not a SnapRef adapter (anima_ref_kv/1)", file.c_str());
+                return false;
+            }
+            ref_t = meta.value("ref_t", 10);
+            modes.clear();
+            if (meta.contains("modes")) {
+                for (const auto& m : meta["modes"]) {
+                    modes.push_back(m.get<std::string>());
+                }
+            } else {
+                modes.push_back("cs");
+            }
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (it.key() == "__metadata__") {
+                    continue;
+                }
+                Entry e;
+                e.dtype = it.value()["dtype"].get<std::string>();
+                for (const auto& d : it.value()["shape"]) {
+                    e.shape.push_back(d.get<int64_t>());
+                }
+                e.begin = it.value()["data_offsets"][0].get<uint64_t>();
+                e.end   = it.value()["data_offsets"][1].get<uint64_t>();
+                entries.emplace(it.key(), std::move(e));
+            }
+            return true;
+        }
+
+        bool has(const std::string& name) const {
+            return entries.count(name) != 0;
+        }
+
+        // Tensor as float32 (bf16 / f16 / f32; an FP8 file is not supported).
+        bool read_f32(const std::string& name, std::vector<float>& out, std::vector<int64_t>* shape = nullptr) const {
+            auto it = entries.find(name);
+            if (it == entries.end()) {
+                return false;
+            }
+            const auto& e = it->second;
+            int64_t n     = 1;
+            for (auto d : e.shape) {
+                n *= d;
+            }
+            const size_t bytes = static_cast<size_t>(e.end - e.begin);
+            std::vector<uint8_t> raw(bytes);
+            std::ifstream in(path, std::ios::binary);
+            in.seekg(static_cast<std::streamoff>(data_start + e.begin));
+            in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(bytes));
+            if (!in) {
+                LOG_ERROR("SnapRef: cannot read %s", name.c_str());
+                return false;
+            }
+            out.resize(static_cast<size_t>(n));
+            if (e.dtype == "F32" && bytes == size_t(n) * 4) {
+                memcpy(out.data(), raw.data(), bytes);
+            } else if (e.dtype == "BF16" && bytes == size_t(n) * 2) {
+                ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t*>(raw.data()), out.data(), n);
+            } else if (e.dtype == "F16" && bytes == size_t(n) * 2) {
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(raw.data()), out.data(), n);
+            } else {
+                LOG_ERROR("SnapRef: %s has dtype %s, which this build does not read (use the bf16 adapter)", name.c_str(), e.dtype.c_str());
+                return false;
+            }
+            if (shape) {
+                *shape = e.shape;
+            }
+            return true;
+        }
+
+        int mode_row(const std::string& mode) const {
+            for (size_t i = 0; i < modes.size(); ++i) {
+                if (modes[i] == mode) {
+                    return static_cast<int>(i);
+                }
+            }
+            return -1;
+        }
+    };
+
+    // LoRA matrices of one stream ("ref" or "tgt") for every block, in a CPU buffer of their own.
+    class SnapRefStreamWeights {
+    public:
+        std::vector<SnapRefBlockLora> blocks;
+        ggml_tensor* mode_embed = nullptr;  // [hidden] row of the mode (ref stream only)
+        size_t bytes            = 0;
+
+        ~SnapRefStreamWeights() { release(); }
+
+        void release() {
+            if (buffer_) {
+                ggml_backend_buffer_free(buffer_);
+                buffer_ = nullptr;
+            }
+            if (ctx_) {
+                ggml_free(ctx_);
+                ctx_ = nullptr;
+            }
+            blocks.clear();
+            mode_embed = nullptr;
+            bytes      = 0;
+        }
+
+        bool loaded() const { return buffer_ != nullptr; }
+
+        // type: GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 or GGML_TYPE_Q8_0.
+        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row) {
+            release();
+            static const std::vector<std::pair<std::string, SnapRefLora SnapRefBlockLora::*>> targets = {
+                {"self_attn.q_proj", &SnapRefBlockLora::self_q},
+                {"self_attn.k_proj", &SnapRefBlockLora::self_k},
+                {"self_attn.v_proj", &SnapRefBlockLora::self_v},
+                {"self_attn.output_proj", &SnapRefBlockLora::self_o},
+                {"cross_attn.q_proj", &SnapRefBlockLora::cross_q},
+                {"cross_attn.output_proj", &SnapRefBlockLora::cross_o},
+                {"mlp.layer1", &SnapRefBlockLora::mlp1},
+                {"mlp.layer2", &SnapRefBlockLora::mlp2},
+            };
+            struct Pending {
+                ggml_tensor* tensor;
+                std::string name;
+            };
+            std::vector<Pending> pending;
+            const size_t n_tensors = size_t(num_blocks) * targets.size() * 2 + 1;
+            ggml_init_params params{ggml_tensor_overhead() * (n_tensors + 8), nullptr, true};
+            ctx_ = ggml_init(params);
+            blocks.assign(num_blocks, SnapRefBlockLora{});
+            int found = 0;
+            for (int b = 0; b < num_blocks; ++b) {
+                for (const auto& [module, field] : targets) {
+                    const std::string root = "anima_ref_kv." + stream + ".blocks." + std::to_string(b) + "." + module + ".";
+                    auto dit               = adapter.entries.find(root + "lora_down");
+                    auto uit               = adapter.entries.find(root + "lora_up");
+                    if (dit == adapter.entries.end() || uit == adapter.entries.end()) {
+                        continue;
+                    }
+                    const auto& ds = dit->second.shape;  // [rank, in]
+                    const auto& us = uit->second.shape;  // [out, rank]
+                    if (ds.size() != 2 || us.size() != 2 || ds[0] != us[1]) {
+                        LOG_ERROR("SnapRef: bad LoRA shape at %s", root.c_str());
+                        return false;
+                    }
+                    ggml_type t_down = type, t_up = type;
+                    if (ggml_is_quantized(type)) {
+                        if (ds[1] % ggml_blck_size(type) != 0) t_down = GGML_TYPE_F16;
+                        if (us[1] % ggml_blck_size(type) != 0) t_up = GGML_TYPE_F16;
+                    }
+                    SnapRefLora& l = blocks[b].*field;
+                    l.down         = ggml_new_tensor_2d(ctx_, t_down, ds[1], ds[0]);
+                    l.up           = ggml_new_tensor_2d(ctx_, t_up, us[1], us[0]);
+                    std::vector<float> alpha;
+                    if (adapter.read_f32(root + "alpha", alpha) && !alpha.empty()) {
+                        l.scale = alpha[0] / float(ds[0]);
+                    }
+                    pending.push_back({l.down, root + "lora_down"});
+                    pending.push_back({l.up, root + "lora_up"});
+                    ++found;
+                }
+            }
+            if (found == 0) {
+                LOG_ERROR("SnapRef: %s has no '%s' LoRA", adapter.path.c_str(), stream.c_str());
+                release();
+                return false;
+            }
+            if (mode_row >= 0 && adapter.has("anima_ref_kv.mode_embed")) {
+                const auto& s = adapter.entries.at("anima_ref_kv.mode_embed").shape;
+                if (s.size() == 2 && mode_row < s[0]) {
+                    mode_embed = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, s[1]);
+                }
+            }
+            buffer_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_cpu_buffer_type());
+            if (!buffer_) {
+                LOG_ERROR("SnapRef: out of memory for the %s LoRA", stream.c_str());
+                release();
+                return false;
+            }
+            bytes = ggml_backend_buffer_get_size(buffer_);
+            std::vector<float> values;
+            std::vector<uint8_t> converted;
+            for (const auto& p : pending) {
+                if (!adapter.read_f32(p.name, values)) {
+                    release();
+                    return false;
+                }
+                const int64_t ne0 = p.tensor->ne[0], ne1 = p.tensor->ne[1];
+                converted.resize(ggml_nbytes(p.tensor));
+                switch (p.tensor->type) {
+                    case GGML_TYPE_F32:
+                        memcpy(converted.data(), values.data(), converted.size());
+                        break;
+                    case GGML_TYPE_F16:
+                        ggml_fp32_to_fp16_row(values.data(), reinterpret_cast<ggml_fp16_t*>(converted.data()), ne0 * ne1);
+                        break;
+                    case GGML_TYPE_BF16:
+                        ggml_fp32_to_bf16_row(values.data(), reinterpret_cast<ggml_bf16_t*>(converted.data()), ne0 * ne1);
+                        break;
+                    default:
+                        ggml_quantize_chunk(p.tensor->type, values.data(), converted.data(), 0, ne1, ne0, nullptr);
+                        break;
+                }
+                ggml_backend_tensor_set(p.tensor, converted.data(), 0, converted.size());
+            }
+            if (mode_embed) {
+                std::vector<int64_t> shape;
+                if (!adapter.read_f32("anima_ref_kv.mode_embed", values, &shape)) {
+                    release();
+                    return false;
+                }
+                ggml_backend_tensor_set(mode_embed, values.data() + size_t(mode_row) * shape[1], 0, ggml_nbytes(mode_embed));
+            }
+            return true;
+        }
+
+    private:
+        ggml_context* ctx_              = nullptr;
+        ggml_backend_buffer_t buffer_   = nullptr;
+    };
+
+}  // namespace Anima
+
+#endif  // __SD_MODEL_DIFFUSION_ANIMA_SNAPREF_HPP__

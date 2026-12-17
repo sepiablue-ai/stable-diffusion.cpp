@@ -35,6 +35,12 @@ namespace sd::api {
             const double scale = std::min(1.0, 1024.0 / std::max(width, height));
             width              = std::max(factor, int(std::round(width * scale / factor)) * factor);
             height             = std::max(factor, int(std::round(height * scale / factor)) * factor);
+        } else if (version == VERSION_ANIMA && request.image.snapref_path && *request.image.snapref_path) {
+            // SnapRef _encode_image: shrink (never enlarge) to the megapixels, keep the aspect, sides multiples of 16
+            const double mp = request.image.snapref_megapixels > 0.f ? request.image.snapref_megapixels : 0.25;
+            const double s  = std::min(1.0, std::sqrt(mp * 1024.0 * 1024.0 / (double(width) * height)));
+            width           = std::max(16, int(width * s) / 16 * 16);
+            height          = std::max(16, int(height * s) / 16 * 16);
         } else if (version != VERSION_ANIMA && !sd_version_is_pid(version)) {
             if (sd_version_is_llada_image(version) || sd_version_is_mage_flow(version) || (version == VERSION_FIBO2 && request.image.ref_images_count == 1)) {
                 width  = target_width;
@@ -54,9 +60,10 @@ namespace sd::api {
         const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
         const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
         const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
-        const auto mode          = version == VERSION_IDEOGRAM4_6 ? "bicubic" : sd_version_is_minimax_h3_image(version) ? "lanczos"
-                                                                                                                        : "bilinear";
-        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(mode)}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
+        const bool snapref       = version == VERSION_ANIMA && request.image.snapref_path && *request.image.snapref_path;
+        const auto mode          = version == VERSION_IDEOGRAM4_6 ? "bicubic" : (sd_version_is_minimax_h3_image(version) || snapref) ? "lanczos"
+                                                                                                                                   : "bilinear";
+        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(mode)}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"posterior_mode", snapref}, {"latent", "reference_latent_" + std::to_string(index)}});
         return pixels;
     }
 
@@ -124,6 +131,20 @@ namespace sd::api {
             request.fields["predictor_options"] += options;
             request.fields["negative_predictor_options"] += options;
             request.fields["reference_predictor_options"] += options;
+        }
+        if (version == VERSION_ANIMA && request.image.snapref_path && *request.image.snapref_path) {
+            std::string strengths;
+            for (size_t i = 0; i < refs.size(); ++i)
+                strengths += (i ? ", " : "") + std::to_string(request.image.snapref_strength);
+            std::string options = ", snapref_path = " + literal(std::string(request.image.snapref_path)) +
+                                  ", snapref_strengths = [" + strengths + "], snapref_condition = snapref_text";
+            if (request.image.snapref_mode && *request.image.snapref_mode)
+                options += ", snapref_mode = " + literal(std::string(request.image.snapref_mode));
+            if (request.image.snapref_lora_type && *request.image.snapref_lora_type)
+                options += ", snapref_lora_type = " + literal(std::string(request.image.snapref_lora_type)) +
+                           ", snapref_ref_lora_type = " + literal(std::string(request.image.snapref_lora_type));
+            request.fields["predictor_options"] += options;
+            request.fields["negative_predictor_options"] += options + ", snapref_reference = false";
         }
         if (sd_version_is_unet_edit(version)) {
             request.fields["predictor_options"] += ", concat = edit_latent";
@@ -205,6 +226,11 @@ namespace sd::api {
             request.values["negative_edit_prompt"] = "<|im_start|>user\n" + text(request.image.negative_prompt) + "<|im_end|>\n";
         }
         request.flags["raw_reference"]            = version == VERSION_SD1_PIX2PIX;
+        request.flags["snapref"]                  = version == VERSION_ANIMA && request.image.snapref_path && *request.image.snapref_path;
+        if (request.flags["snapref"].get<bool>() && !refs)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "--snapref needs a reference picture (-r)");
+        if (request.image.snapref_path && *request.image.snapref_path && version != VERSION_ANIMA)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "--snapref works with Anima only");
         request.flags["reference_image_guidance"] = reference_guidance && image_guidance;
         request.flags["hidream_o1"]               = version == VERSION_HIDREAM_O1;
         request.flags["control_image_guidance"]   = image_guidance && version == VERSION_FLUX_CONTROLS;

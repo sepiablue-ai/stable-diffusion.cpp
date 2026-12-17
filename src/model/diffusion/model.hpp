@@ -54,9 +54,22 @@ struct Flux3DiffusionExtra {
     const sd::Tensor<float>* target_timestep = nullptr;
 };
 
+struct AnimaSnapRefParams {
+    std::string path;                    // SnapRef adapter (anima_ref_kv/1 safetensors)
+    std::string mode = "cs";             // cs (character & style) or char
+    std::vector<float> strengths;        // per reference picture; 1 = as trained
+    bool read_reference = true;          // false: the negative branch (target LoRA only, no reference)
+    std::string lora_type     = "q8_0";  // target LoRA in memory: q8_0, f16, bf16 or f32
+    std::string ref_lora_type = "q8_0";  // reference LoRA (loaded only for the reference pass)
+    const sd::Tensor<float>* context     = nullptr;  // condition of an empty caption
+    const sd::Tensor<int32_t>* t5_ids    = nullptr;
+    const sd::Tensor<float>* t5_weights  = nullptr;
+};
+
 struct AnimaDiffusionExtra {
     const sd::Tensor<int32_t>* t5_ids   = nullptr;
     const sd::Tensor<float>* t5_weights = nullptr;
+    const AnimaSnapRefParams* snapref   = nullptr;
 };
 
 struct QwenImage21DiffusionExtra {

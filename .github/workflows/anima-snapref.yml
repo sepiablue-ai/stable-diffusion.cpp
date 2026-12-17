@@ -1,0 +1,75 @@
+name: anima-snapref release
+
+# Builds the Linux x86_64 CPU release of this fork (same CMake options as upstream's ubuntu-latest-cmake job) and
+# attaches the zip and its SHA256 to a GitHub release. Runs on a tag such as anima-snapref-1, or by hand.
+
+on:
+  push:
+    tags:
+      - "anima-snapref-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (e.g. anima-snapref-1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  linux-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev zip
+
+      - name: Build
+        run: |
+          mkdir build
+          cd build
+          cmake .. -DSD_BUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_GGML_LIB=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
+          cmake --build . --config Release
+
+      - name: Check
+        run: |
+          ./build/bin/sd-cli --version
+          ./build/bin/sd-cli --help | grep -q -- '--snapref'
+
+      - name: Pack
+        id: pack
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          ZIP="sd-${TAG}-$(git rev-parse --short HEAD)-bin-Linux-Ubuntu-24.04-x86_64.zip"
+          cp ggml/LICENSE ./build/bin/ggml.txt
+          cp LICENSE ./build/bin/stable-diffusion.cpp.txt
+          cp LICENSE-SnapRef ./build/bin/SnapRef-LICENSE.txt
+          cp ANIMA_SNAPREF.md ./build/bin/ANIMA_SNAPREF.md
+          cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
+          cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp /usr/share/doc/libssl-dev/copyright ./build/bin/openssl.txt
+          chmod +x start-server.sh
+          zip -j "$ZIP" ./build/bin/* ./start-server.sh ./start-server.bat
+          sha256sum "$ZIP" > "$ZIP.sha256"
+          cat "$ZIP.sha256"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.pack.outputs.tag }}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+              --notes "stable-diffusion.cpp master-1239-786ac39 with SnapRef for Anima (see ANIMA_SNAPREF.md). Linux x86_64 CPU build by GitHub Actions."
+          gh release upload "$TAG" "${{ steps.pack.outputs.zip }}" "${{ steps.pack.outputs.zip }}.sha256" --clobber

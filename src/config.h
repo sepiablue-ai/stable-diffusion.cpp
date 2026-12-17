@@ -168,6 +168,11 @@ namespace sd {
         bool circular_x{};
         bool circular_y{};
         enum sd_control_type_t control_type {};
+        const char* snapref_path{};       // SnapRef adapter for Anima; the reference pictures are ref_images
+        const char* snapref_mode{};       // cs (character & style, default) or char
+        const char* snapref_lora_type{};  // q8_0 (default), f16, bf16 or f32
+        float snapref_strength{};         // 1 = as trained
+        float snapref_megapixels{};       // reference pictures are shrunk to this size (never enlarged)
 
         ImageConfig();
     };

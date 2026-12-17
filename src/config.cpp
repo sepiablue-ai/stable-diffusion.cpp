@@ -85,6 +85,8 @@ namespace sd {
         batch_count       = 1;
         control_strength  = 0.9f;
         qwen_image_layers = 3;
+        snapref_strength   = 1.0f;
+        snapref_megapixels = 0.25f;
         circular_x        = false;
         circular_y        = false;
         vae_tiling_params = {false, false, 0, 0, 0.5f, 0.0f, 0.0f, nullptr};

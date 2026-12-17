@@ -228,6 +228,11 @@ struct SDGenerationParams {
     std::optional<float> strength;
     std::optional<float> control_strength;
     std::optional<float> ip_adapter_strength;
+    std::optional<std::string> snapref_path;
+    std::optional<std::string> snapref_mode;
+    std::optional<std::string> snapref_lora_type;
+    std::optional<float> snapref_strength;
+    std::optional<float> snapref_megapixels;
     bool embed_image_metadata = true;
 
     std::string init_image_path;

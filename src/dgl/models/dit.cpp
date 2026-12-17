@@ -375,6 +375,7 @@ namespace sd::dgl::models {
         params.force_ref_timestep_zero = options.force_ref_timestep_zero;
         UNetControls unet_controls;
         std::vector<ZImageControlInput> z_image_controls;
+        AnimaSnapRefParams snapref_params;
         if (sd_version_is_unet(version())) {
             if (step.compute_controls)
                 unet_controls = step.compute_controls(input, timesteps, condition);
@@ -389,7 +390,21 @@ namespace sd::dgl::models {
         } else if (version() == VERSION_QWEN_IMAGE_2_1) {
             params.extra = QwenImage21DiffusionExtra{&condition.c_token_types, step.qwen_prefix_id};
         } else if (sd_version_is_anima(version())) {
-            params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights)};
+            const AnimaSnapRefParams* snapref = nullptr;
+            if (!options.snapref.path.empty()) {
+                const auto& sc                 = *options.snapref.condition;
+                snapref_params.path            = options.snapref.path;
+                snapref_params.mode            = options.snapref.mode;
+                snapref_params.strengths       = options.snapref.strengths;
+                snapref_params.read_reference  = options.snapref.read_reference;
+                snapref_params.lora_type       = options.snapref.lora_type;
+                snapref_params.ref_lora_type   = options.snapref.ref_lora_type;
+                snapref_params.context         = present(sc.c_crossattn);
+                snapref_params.t5_ids          = present(sc.c_t5_ids);
+                snapref_params.t5_weights      = present(sc.c_t5_weights);
+                snapref                        = &snapref_params;
+            }
+            params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights), snapref};
         } else if (sd_version_is_wan(version())) {
             params.extra = WanDiffusionExtra{present(options.vace_context), options.vace_strength, present(options.audio_embedding)};
         } else if (sd_version_is_hunyuan_video(version())) {

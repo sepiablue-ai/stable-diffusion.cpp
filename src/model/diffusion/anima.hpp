@@ -13,6 +13,7 @@
 #include "model/common/rope.hpp"
 #include "model/diffusion/flux.hpp"
 #include "model/diffusion/model.hpp"
+#include "model/diffusion/anima_snapref.hpp"  // SnapRef port (Apache-2.0, see LICENSE-SnapRef)
 
 namespace Anima {
     constexpr int ANIMA_GRAPH_SIZE = 65536;
@@ -201,7 +202,9 @@ namespace Anima {
                              ggml_tensor* hidden_states,
                              ggml_tensor* encoder_hidden_states = nullptr,
                              ggml_tensor* pe_q                  = nullptr,
-                             ggml_tensor* pe_k                  = nullptr) {
+                             ggml_tensor* pe_k                  = nullptr,
+                             const SnapRefBlockState* snapref   = nullptr,
+                             bool cross                         = false) {
             if (encoder_hidden_states == nullptr) {
                 encoder_hidden_states = hidden_states;
             }
@@ -216,6 +219,14 @@ namespace Anima {
             auto q = q_proj->forward(ctx, hidden_states);
             auto k = k_proj->forward(ctx, encoder_hidden_states);
             auto v = v_proj->forward(ctx, encoder_hidden_states);
+            const SnapRefBlockLora* lora = snapref ? snapref->lora : nullptr;
+            if (lora) {
+                q = snapref_lora(ctx->ggml_ctx, cross ? &lora->cross_q : &lora->self_q, hidden_states, q);
+                if (!cross) {
+                    k = snapref_lora(ctx->ggml_ctx, &lora->self_k, encoder_hidden_states, k);
+                    v = snapref_lora(ctx->ggml_ctx, &lora->self_v, encoder_hidden_states, v);
+                }
+            }
 
             int64_t N   = q->ne[2];
             int64_t L_q = q->ne[1];
@@ -236,16 +247,52 @@ namespace Anima {
                 if (pe_k == nullptr) {
                     pe_k = pe_q;
                 }
-                auto q_rope = Rope::apply_rope(ctx, q4, pe_q, false);
-                auto k_rope = Rope::apply_rope(ctx, k4, pe_k, false);
-                attn_out    = ggml_ext_attention_ext(ctx,
-                                                     q_rope,
-                                                     k_rope,
-                                                     v4,
-                                                     num_heads,
-                                                     nullptr,
-                                                     true,
-                                                     ctx->attn_type);
+                auto q_rope              = Rope::apply_rope(ctx, q4, pe_q, false);
+                auto k_rope              = Rope::apply_rope(ctx, k4, pe_k, false);
+                ggml_tensor* attn_k      = k_rope;
+                ggml_tensor* attn_v      = v4;
+                ggml_tensor* attn_mask   = nullptr;
+                const SnapRefAttention* sr = (snapref && !cross) ? snapref->attn : nullptr;
+                if (sr && sr->mode == SnapRefAttention::Mode::RECORD) {
+                    // Self-attention K (after norm and RoPE) and V of the reference tokens, kept for sampling.
+                    GGML_ASSERT(N == 1);
+                    ctx->expand_graph(q_rope);
+                    const std::string base = sr->name + "." + std::to_string(snapref->block);
+                    auto keep              = [&](ggml_tensor* t, const char* part) {
+                        auto flat = ggml_reshape_2d(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, t), num_heads * head_dim, L_k);
+                        auto copy = ggml_cast(ctx->ggml_ctx, flat, sr->type);
+                        ctx->persist_cache_tensor(base + "." + part, copy);
+                    };
+                    keep(k_rope, "k");
+                    keep(v4, "v");
+                } else if (sr && sr->mode == SnapRefAttention::Mode::ATTEND) {
+                    GGML_ASSERT(N == 1);
+                    std::vector<ggml_tensor*> ks, vs;
+                    for (size_t r = 0; r < sr->ref_lengths.size(); ++r) {
+                        const std::string base = sr->ref_names[r] + "." + std::to_string(snapref->block);
+                        auto rk                = ctx->load_cache_tensor(base + ".k");
+                        auto rv                = ctx->load_cache_tensor(base + ".v");
+                        GGML_ASSERT(rk != nullptr && rv != nullptr);
+                        const int64_t len = sr->ref_lengths[r];
+                        if (rk->type != GGML_TYPE_F32) rk = ggml_cast(ctx->ggml_ctx, rk, GGML_TYPE_F32);
+                        if (rv->type != GGML_TYPE_F32) rv = ggml_cast(ctx->ggml_ctx, rv, GGML_TYPE_F32);
+                        ks.push_back(ggml_reshape_4d(ctx->ggml_ctx, rk, head_dim, len, num_heads, 1));
+                        vs.push_back(ggml_reshape_4d(ctx->ggml_ctx, rv, head_dim, num_heads, len, 1));
+                    }
+                    for (size_t r = ks.size(); r-- > 0;) {
+                        attn_k = ggml_concat(ctx->ggml_ctx, ks[r], attn_k, 1);
+                        attn_v = ggml_concat(ctx->ggml_ctx, vs[r], attn_v, 2);
+                    }
+                    attn_mask = sr->mask;
+                }
+                attn_out = ggml_ext_attention_ext(ctx,
+                                                  q_rope,
+                                                  attn_k,
+                                                  attn_v,
+                                                  num_heads,
+                                                  attn_mask,
+                                                  true,
+                                                  ctx->attn_type);
             } else {
                 auto q_flat = ggml_reshape_3d(ctx->ggml_ctx, q4, head_dim * num_heads, L_q, N);
                 auto k_flat = ggml_reshape_3d(ctx->ggml_ctx, k4, head_dim * num_heads, L_k, N);
@@ -259,7 +306,11 @@ namespace Anima {
                                                      ctx->attn_type);
             }
 
-            return out_proj->forward(ctx, attn_out);
+            auto out = out_proj->forward(ctx, attn_out);
+            if (lora) {
+                out = snapref_lora(ctx->ggml_ctx, cross ? &lora->cross_o : &lora->self_o, attn_out, out);
+            }
+            return out;
         }
     };
 
@@ -270,14 +321,16 @@ namespace Anima {
             blocks["layer2"] = std::make_shared<Linear>(hidden_dim, dim, false);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const SnapRefBlockLora* lora = nullptr) {
             auto layer1 = std::dynamic_pointer_cast<Linear>(blocks["layer1"]);
             auto layer2 = std::dynamic_pointer_cast<Linear>(blocks["layer2"]);
 
-            x = layer1->forward(ctx, x);
-            x = ggml_ext_gelu(ctx, x, true);
-            x = layer2->forward(ctx, x);
-            return x;
+            auto h = layer1->forward(ctx, x);
+            if (lora) h = snapref_lora(ctx->ggml_ctx, &lora->mlp1, x, h);
+            h      = ggml_ext_gelu(ctx, h, true);
+            auto y = layer2->forward(ctx, h);
+            if (lora) y = snapref_lora(ctx->ggml_ctx, &lora->mlp2, h, y);
+            return y;
         }
     };
 
@@ -408,7 +461,8 @@ namespace Anima {
                              ggml_tensor* encoder_hidden_states,
                              ggml_tensor* embedded_timestep,
                              ggml_tensor* temb,
-                             ggml_tensor* image_pe) {
+                             ggml_tensor* image_pe,
+                             const SnapRefBlockState* snapref = nullptr) {
             auto norm1 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_self_attn"]);
             auto attn1 = std::dynamic_pointer_cast<AnimaAttention>(blocks["self_attn"]);
             auto norm2 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_cross_attn"]);
@@ -417,15 +471,15 @@ namespace Anima {
             auto mlp   = std::dynamic_pointer_cast<AnimaMLP>(blocks["mlp"]);
 
             auto [normed1, gate1] = norm1->forward(ctx, hidden_states, embedded_timestep, temb);
-            auto h                = attn1->forward(ctx, normed1, nullptr, image_pe, image_pe);
+            auto h                = attn1->forward(ctx, normed1, nullptr, image_pe, image_pe, snapref, false);
             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate1));
 
             auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb);
-            h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr);
+            h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr, snapref, true);
             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate2));
 
             auto [normed3, gate3] = norm3->forward(ctx, hidden_states, embedded_timestep, temb);
-            h                     = mlp->forward(ctx, normed3);
+            h                     = mlp->forward(ctx, normed3, snapref ? snapref->lora : nullptr);
             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate3));
 
             return hidden_states;
@@ -488,7 +542,10 @@ namespace Anima {
                              ggml_tensor* t5_weights               = nullptr,
                              ggml_tensor* adapter_q_pe             = nullptr,
                              ggml_tensor* adapter_k_pe             = nullptr,
-                             std::vector<ggml_tensor*> ref_latents = {}) {
+                             std::vector<ggml_tensor*> ref_latents = {},
+                             const std::vector<SnapRefBlockLora>* snapref_lora = nullptr,
+                             const SnapRefAttention* snapref_attn            = nullptr,
+                             ggml_tensor* snapref_mode_embed                 = nullptr) {
             GGML_ASSERT(x->ne[3] == 1);
 
             auto x_embedder       = std::dynamic_pointer_cast<XEmbedder>(blocks["x_embedder"]);
@@ -518,6 +575,10 @@ namespace Anima {
             auto timestep_proj     = ggml_ext_timestep_embedding(ctx, timestep, static_cast<int>(config.hidden_size));
             auto temb              = t_embedder->forward(ctx, timestep_proj);
             auto embedded_timestep = t_embedding_norm->forward(ctx, timestep_proj);
+            if (snapref_mode_embed != nullptr) {
+                // SnapRef reference pass: the mode embedding is added to the (normed) timestep embedding only
+                embedded_timestep = ggml_add(ctx->ggml_ctx, embedded_timestep, snapref_mode_embed);
+            }
 
             if (t5_ids != nullptr) {
                 auto adapted_context = llm_adapter->forward(ctx, encoder_hidden_states, t5_ids, adapter_q_pe, adapter_k_pe);
@@ -549,7 +610,15 @@ namespace Anima {
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
-                x          = block->forward(ctx, x, encoder_hidden_states, embedded_timestep, temb, image_pe);
+                SnapRefBlockState snapref_state;
+                const SnapRefBlockState* snapref = nullptr;
+                if ((snapref_lora != nullptr && i < (int)snapref_lora->size()) || snapref_attn != nullptr) {
+                    snapref_state.lora  = (snapref_lora != nullptr && i < (int)snapref_lora->size()) ? &(*snapref_lora)[i] : nullptr;
+                    snapref_state.attn  = snapref_attn;
+                    snapref_state.block = i;
+                    snapref             = &snapref_state;
+                }
+                x = block->forward(ctx, x, encoder_hidden_states, embedded_timestep, temb, image_pe, snapref);
                 sd::ggml_graph_cut::mark_graph_cut(x, "anima.blocks." + std::to_string(i), "x");
             }
             x = ggml_ext_slice(ctx, x, 1, 0, img_len);
@@ -564,6 +633,19 @@ namespace Anima {
 
     struct AnimaRunner : public DiffusionModelRunner {
         sd::PECache pe_cache_;
+
+        // SnapRef state (see anima_snapref.hpp)
+        struct SnapRefRun {
+            const std::vector<SnapRefBlockLora>* lora = nullptr;
+            SnapRefAttention attn;
+            bool use_attn                     = false;
+            ggml_tensor* mode_embed           = nullptr;
+            const sd::Tensor<float>* image_pe = nullptr;  // RECORD: the reference's own RoPE
+            const sd::Tensor<float>* mask     = nullptr;  // ATTEND: key bias
+        };
+        std::unique_ptr<SnapRefAdapter> snapref_adapter_;
+        SnapRefStreamWeights snapref_tgt_;
+        ggml_type snapref_tgt_type_ = GGML_TYPE_COUNT;
 
     public:
         AnimaConfig config;
@@ -641,7 +723,8 @@ namespace Anima {
                                  const sd::Tensor<float>& context_tensor                  = {},
                                  const sd::Tensor<int32_t>& t5_ids_tensor                 = {},
                                  const sd::Tensor<float>& t5_weights_tensor               = {},
-                                 const std::vector<sd::Tensor<float>>& ref_latents_tensor = {}) {
+                                 const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
+                                 const SnapRefRun* snapref                                = nullptr) {
             ggml_tensor* x          = make_input(x_tensor);
             ggml_tensor* timesteps  = make_input(timesteps_tensor);
             ggml_tensor* context    = make_optional_input(context_tensor);
@@ -663,7 +746,7 @@ namespace Anima {
             sd::PECacheKey image_pe_key("anima.image_pe");
             image_pe_key.add(h_pad).add(w_pad).add(config.patch_size).add(config.theta).add(config.axes_dim).add(config.head_dim);
             image_pe_key.add_shapes(ref_latents).add(circular_x_enabled).add(circular_y_enabled);
-            auto image_pe = make_input(pe_cache_.get_or_create(image_pe_key, [&]() {
+            auto image_pe = (snapref && snapref->image_pe) ? make_input(*snapref->image_pe) : make_input(pe_cache_.get_or_create(image_pe_key, [&]() {
                 auto image_pe_vec     = finish_rope_pe(gen_anima_image_pe_vec(1,
                                                                               static_cast<int>(h_pad),
                                                                               static_cast<int>(w_pad),
@@ -696,7 +779,16 @@ namespace Anima {
                 }));
             }
 
-            auto runner_ctx = get_context();
+            SnapRefAttention attn;
+            const SnapRefAttention* attn_ptr = nullptr;
+            if (snapref && snapref->use_attn) {
+                attn = snapref->attn;
+                if (snapref->mask) {
+                    attn.mask = make_input(*snapref->mask);
+                }
+                attn_ptr = &attn;
+            }
+            auto runner_ctx = get_context(gf);
             auto out        = net.forward(&runner_ctx,
                                           x,
                                           timesteps,
@@ -706,7 +798,10 @@ namespace Anima {
                                           t5_weights,
                                           adapter_q_pe,
                                           adapter_k_pe,
-                                          ref_latents);
+                                          ref_latents,
+                                          snapref ? snapref->lora : nullptr,
+                                          attn_ptr,
+                                          snapref ? snapref->mode_embed : nullptr);
 
             ggml_build_forward_expand(gf, out);
             return gf;
@@ -718,11 +813,198 @@ namespace Anima {
                                   const sd::Tensor<float>& context                  = {},
                                   const sd::Tensor<int32_t>& t5_ids                 = {},
                                   const sd::Tensor<float>& t5_weights               = {},
-                                  const std::vector<sd::Tensor<float>>& ref_latents = {}) {
+                                  const std::vector<sd::Tensor<float>>& ref_latents = {},
+                                  const SnapRefRun* snapref                         = nullptr) {
             auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(x, timesteps, context, t5_ids, t5_weights, ref_latents);
+                return build_graph(x, timesteps, context, t5_ids, t5_weights, ref_latents, snapref);
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+        }
+
+        static ggml_type snapref_lora_type(const std::string& name) {
+            if (name == "f32") return GGML_TYPE_F32;
+            if (name == "f16") return GGML_TYPE_F16;
+            if (name == "bf16") return GGML_TYPE_BF16;
+            if (name == "q8_0" || name.empty()) return GGML_TYPE_Q8_0;
+            LOG_WARN("SnapRef: unknown LoRA type '%s', using q8_0", name.c_str());
+            return GGML_TYPE_Q8_0;
+        }
+
+        static uint64_t snapref_digest(const sd::Tensor<float>& t, uint64_t h) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(t.data());
+            const size_t n    = size_t(t.numel()) * sizeof(float);
+            for (size_t i = 0; i < n; ++i) {
+                h = (h ^ bytes[i]) * 1099511628211ull;
+            }
+            for (auto d : t.shape()) {
+                h = (h ^ uint64_t(d)) * 1099511628211ull;
+            }
+            return h;
+        }
+
+        bool snapref_has_cache(const std::string& name, int64_t len) {
+            for (int i = 0; i < config.num_layers; ++i) {
+                const auto base = name + "." + std::to_string(i);
+                auto k          = get_cache_tensor_by_name(base + ".k");
+                auto v          = get_cache_tensor_by_name(base + ".v");
+                if (k == nullptr || v == nullptr || k->ne[1] != len || v->ne[1] != len) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        sd::Tensor<float> snapref_compute(int n_threads,
+                                          const DiffusionParams& diffusion_params,
+                                          const AnimaDiffusionExtra* extra,
+                                          const std::vector<sd::Tensor<float>>& refs) {
+            const auto& sp = *extra->snapref;
+            const auto& x  = *diffusion_params.x;
+            const ggml_type tgt_type = snapref_lora_type(sp.lora_type);
+            if (!snapref_adapter_ || snapref_adapter_->path != sp.path) {
+                snapref_tgt_.release();
+                snapref_adapter_ = std::make_unique<SnapRefAdapter>();
+                if (!snapref_adapter_->open(sp.path)) {
+                    snapref_adapter_.reset();
+                    return {};
+                }
+                if (snapref_adapter_->mode_row(sp.mode) < 0) {
+                    LOG_ERROR("SnapRef: %s has no mode '%s'", sp.path.c_str(), sp.mode.c_str());
+                    snapref_adapter_.reset();
+                    return {};
+                }
+                LOG_INFO("SnapRef: adapter %s (run %s, ref_t %d)", sp.path.c_str(),
+                         snapref_adapter_->meta.value("run", std::string("?")).c_str(), snapref_adapter_->ref_t);
+            }
+            auto& adapter = *snapref_adapter_;
+            if (!snapref_tgt_.loaded() || snapref_tgt_type_ != tgt_type) {
+                if (!snapref_tgt_.load(adapter, "tgt", int(config.num_layers), tgt_type, -1)) {
+                    return {};
+                }
+                snapref_tgt_type_ = tgt_type;
+                LOG_INFO("SnapRef: target LoRA loaded (%s, %.1f MB)", ggml_type_name(tgt_type), snapref_tgt_.bytes / 1048576.0);
+            }
+            const int64_t W = x.shape()[0], H = x.shape()[1];
+            uint64_t key    = 1469598103934665603ull;
+            key             = (key ^ uint64_t(W)) * 1099511628211ull;
+            key             = (key ^ uint64_t(H)) * 1099511628211ull;
+            for (char c : sp.mode) key = (key ^ uint64_t(uint8_t(c))) * 1099511628211ull;
+            if (sp.context) key = snapref_digest(*sp.context, key);
+            const std::string name = "anima.snapref." + std::to_string(key);
+            const ggml_type kv_type = GGML_TYPE_F16;
+
+            std::vector<int64_t> lengths;
+            for (size_t r = 0; r < refs.size(); ++r) {
+                const auto& ref        = refs[r];
+                const int64_t rw = ref.shape()[0], rh = ref.shape()[1];
+                const int64_t hp = (rh + config.patch_size - 1) / config.patch_size;
+                const int64_t wp = (rw + config.patch_size - 1) / config.patch_size;
+                lengths.push_back(hp * wp);
+                const std::string ref_name = name + "." + std::to_string(snapref_digest(ref, 1469598103934665603ull)) + "." + std::to_string(r);
+                if (snapref_has_cache(ref_name, hp * wp)) {
+                    continue;
+                }
+                const int64_t t0 = ggml_time_ms();
+                SnapRefStreamWeights ref_lora;
+                const int row = adapter.mode_row(sp.mode);
+                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row)) {
+                    return {};
+                }
+                LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(snapref_lora_type(sp.ref_lora_type)), ref_lora.bytes / 1048576.0);
+                // RoPE of the reference: t = ref_t, centred on the target (SnapRef _encode_reference)
+                const double h0d = std::nearbyint(double(H / 2) / 2.0 - double(hp) / 2.0);
+                const double w0d = std::nearbyint(double(W / 2) / 2.0 - double(wp) / 2.0);
+                Rope::Embedding emb;
+                emb.batch_size = 1;
+                emb.ids        = Rope::gen_flux_img_ids(int(rh), int(rw),
+                                                        config.patch_size, 1, 3, adapter.ref_t, int(h0d), int(w0d), false, &emb.positions);
+                std::vector<float> thetas = {
+                    static_cast<float>(config.theta) * calc_ntk_factor(1.0f, config.axes_dim[0]),
+                    static_cast<float>(config.theta) * calc_ntk_factor(4.0f, config.axes_dim[1]),
+                    static_cast<float>(config.theta) * calc_ntk_factor(4.0f, config.axes_dim[2]),
+                };
+                emb.values        = Rope::embed_nd(emb.ids, 1, thetas, config.axes_dim, emb.layout, &emb.frequencies);
+                auto pe_values    = finish_rope_pe(std::move(emb));
+                const int64_t len = int64_t(pe_values.size()) / (2 * 2 * (config.head_dim / 2));
+                sd::Tensor<float> ref_pe({2, 2, config.head_dim / 2, len}, std::move(pe_values));
+                SnapRefRun run;
+                run.lora            = &ref_lora.blocks;
+                run.use_attn        = true;
+                run.attn.mode       = SnapRefAttention::Mode::RECORD;
+                run.attn.name       = ref_name;
+                run.attn.type       = kv_type;
+                run.mode_embed      = ref_lora.mode_embed;
+                run.image_pe        = &ref_pe;
+                auto zero_t         = sd::Tensor<float>::from_vector({0.f});
+                static const std::vector<sd::Tensor<float>> no_refs;
+                auto rec            = compute(n_threads, ref, zero_t,
+                                              tensor_or_empty(sp.context), tensor_or_empty(sp.t5_ids), tensor_or_empty(sp.t5_weights),
+                                              no_refs, &run);
+                if (rec.empty() || !snapref_has_cache(ref_name, hp * wp)) {
+                    LOG_ERROR("SnapRef: the reference pass failed");
+                    return {};
+                }
+                if (const char* dump = getenv("SD_SNAPREF_DUMP")) {  // debugging: raw float32 files
+                    auto write = [&](const std::string& file, const float* data, size_t n) {
+                        FILE* f = fopen((std::string(dump) + "/" + file).c_str(), "wb");
+                        if (f) { fwrite(data, sizeof(float), n, f); fclose(f); }
+                    };
+                    write("ref_latent.f32", ref.data(), size_t(ref.numel()));
+                    if (sp.context) write("context.f32", sp.context->data(), size_t(sp.context->numel()));
+                    if (sp.t5_ids) {
+                        std::vector<float> ids(sp.t5_ids->data(), sp.t5_ids->data() + sp.t5_ids->numel());
+                        write("t5_ids.f32", ids.data(), ids.size());
+                    }
+                    for (int b : {0, 13, int(config.num_layers) - 1}) {
+                        for (const char* part : {"k", "v"}) {
+                            auto t = get_cache_tensor_by_name(ref_name + "." + std::to_string(b) + "." + part);
+                            std::vector<uint8_t> raw(ggml_nbytes(t));
+                            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+                            std::vector<float> v(ggml_nelements(t));
+                            if (t->type == GGML_TYPE_F16) ggml_fp16_to_fp32_row((const ggml_fp16_t*)raw.data(), v.data(), v.size());
+                            else memcpy(v.data(), raw.data(), raw.size());
+                            write("kv_" + std::to_string(b) + "_" + part + ".f32", v.data(), v.size());
+                        }
+                    }
+                    LOG_INFO("SnapRef: dumped to %s (ref latent %lld x %lld x %lld)", dump, (long long)ref.shape()[0], (long long)ref.shape()[1], (long long)ref.shape()[2]);
+                }
+                LOG_INFO("SnapRef: reference %zu encoded (%lldx%lld latent, %lld tokens) in %.2fs", r,
+                         (long long)rw, (long long)rh, (long long)(hp * wp), (ggml_time_ms() - t0) / 1000.0);
+            }
+            SnapRefRun run;
+            run.lora = &snapref_tgt_.blocks;
+            sd::Tensor<float> mask;
+            if (sp.read_reference) {
+                run.use_attn         = true;
+                run.attn.mode        = SnapRefAttention::Mode::ATTEND;
+                run.attn.ref_lengths = lengths;
+                run.attn.type        = kv_type;
+                for (size_t r = 0; r < refs.size(); ++r) {
+                    run.attn.ref_names.push_back(name + "." + std::to_string(snapref_digest(refs[r], 1469598103934665603ull)) + "." + std::to_string(r));
+                }
+                bool biased = false;
+                for (float w : sp.strengths) biased |= (w != 1.f);
+                if (biased) {
+                    int64_t total = 0;
+                    for (auto l : lengths) total += l;
+                    const int64_t n_kv = total + (W / config.patch_size) * (H / config.patch_size);
+                    mask               = sd::Tensor<float>::zeros({n_kv, 1});
+                    int64_t pos        = 0;
+                    for (size_t r = 0; r < lengths.size(); ++r) {
+                        const float w    = r < sp.strengths.size() ? sp.strengths[r] : 1.f;
+                        const float bias = w > 0.f ? std::log(w) : -INFINITY;
+                        for (int64_t i = 0; i < lengths[r]; ++i) mask[pos + i] = bias;
+                        pos += lengths[r];
+                    }
+                    run.mask = &mask;
+                }
+            }
+            static const std::vector<sd::Tensor<float>> no_refs;
+            return compute(n_threads, x, *diffusion_params.timesteps,
+                           tensor_or_empty(diffusion_params.context),
+                           tensor_or_empty(extra->t5_ids),
+                           tensor_or_empty(extra->t5_weights),
+                           no_refs, &run);
         }
 
         sd::Tensor<float> compute(int n_threads,
@@ -731,6 +1013,14 @@ namespace Anima {
             GGML_ASSERT(diffusion_params.timesteps != nullptr);
             const auto* extra = diffusion_extra_as<AnimaDiffusionExtra>(diffusion_params);
             static const std::vector<sd::Tensor<float>> empty_ref_latents;
+            if (extra->snapref != nullptr && !extra->snapref->path.empty()) {
+                const auto& refs = diffusion_params.ref_latents ? *diffusion_params.ref_latents : empty_ref_latents;
+                if (refs.empty()) {
+                    LOG_ERROR("SnapRef needs a reference image (-r)");
+                    return {};
+                }
+                return snapref_compute(n_threads, diffusion_params, extra, refs);
+            }
             return compute(n_threads,
                            *diffusion_params.x,
                            *diffusion_params.timesteps,

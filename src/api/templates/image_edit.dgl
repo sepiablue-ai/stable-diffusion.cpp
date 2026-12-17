@@ -56,6 +56,9 @@ fn main({{inputs}}) {
 {% else %}
     positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
 {% endif %}
+{% if flags.snapref %}
+    snapref_text = encode_prompt(text, "", width = width, height = height)
+{% endif %}
 {% if flags.minit2i %}
     negative_text = zero_out(positive_text, fields = ["vector"])
 {% elif flags.ming %}

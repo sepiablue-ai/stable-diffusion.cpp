@@ -372,6 +372,11 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
     img.choice("control_type", &sd::ImageConfig::control_type, str_to_sd_control_type, SD_CONTROL_TYPE_COUNT);
     img.image("mask_image", &sd::ImageConfig::mask_image);
     img.integer("qwen_image_layers", &sd::ImageConfig::qwen_image_layers, 0, INT32_MAX);
+    img.string("snapref_path", &sd::ImageConfig::snapref_path);
+    img.string("snapref_mode", &sd::ImageConfig::snapref_mode);
+    img.string("snapref_lora_type", &sd::ImageConfig::snapref_lora_type);
+    img.number("snapref_strength", &sd::ImageConfig::snapref_strength, 0, 2);
+    img.number("snapref_megapixels", &sd::ImageConfig::snapref_megapixels, 0.01, 4);
 
     vid.frames("control_frames", &sd::VideoConfig::control_frames, &sd::VideoConfig::control_frames_size);
     vid.image("end_image", &sd::VideoConfig::end_image);

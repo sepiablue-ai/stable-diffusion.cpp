@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include "core/tensor.hpp"
 #include "model/common/rope_circular.hpp"
@@ -32,7 +35,19 @@ namespace sd::dgl::models {
         float sigma, timestep, input_scale, skip_scale, output_scale;
     };
 
+    // SnapRef (Anima): see model/diffusion/anima_snapref.hpp
+    struct SnapRefOptions {
+        std::string path;
+        std::string mode = "cs";
+        std::vector<float> strengths;
+        bool read_reference       = true;
+        std::string lora_type     = "q8_0";
+        std::string ref_lora_type = "q8_0";
+        std::shared_ptr<SDCondition> condition;  // empty caption
+    };
+
     struct DiffusionPredictionOptions {
+        SnapRefOptions snapref;
         sd::Tensor<float> vace_context, audio_embedding, video_positions;
         std::vector<int> skip_layers;
         float guidance                      = 3.5f;

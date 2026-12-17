@@ -2,6 +2,8 @@
 {% if center_crop %}
     {{name}}_resized = tensor::interpolate({{name}}_original, size = [{{resize_width}}, {{resize_height}}], mode = "lanczos")
     {{name}}_pixels = tensor::crop({{name}}_resized, axes = [0, 1], start = [{{crop_x}}, {{crop_y}}], size = [{{width}}, {{height}}])
+{% elif posterior_mode %}
+    {{name}}_pixels = image::to_f32(tensor::interpolate({{name}}, size = [{{width}}, {{height}}], axes = [1, 2], mode = "lanczos", antialias = true), channels = {{channels}})
 {% else %}
     {{name}}_pixels = tensor::interpolate({{name}}_original, size = [{{width}}, {{height}}], mode = {{mode}})
 {% endif %}
@@ -11,6 +13,8 @@
 {% elif augment %}
     {{latent}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}))
     {{latent}} = h3_image_reference_noise({{latent}}_raw, seed)
+{% elif posterior_mode %}
+    {{latent}} = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
 {% else %}
     {{latent}} = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}))
 {% endif %}

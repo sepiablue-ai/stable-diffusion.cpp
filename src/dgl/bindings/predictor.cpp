@@ -45,6 +45,22 @@ namespace sd::dgl {
         options.video_sigma_shift = float(get_number(args, "video_sigma_shift"));
         options.audio_sigma_shift = float(get_number(args, "audio_sigma_shift"));
         options.vace_strength     = float(get_number(args, "vace_strength"));
+        options.snapref.path      = get_string(args, "snapref_path");
+        if (!options.snapref.path.empty()) {
+            options.snapref.mode           = get_string(args, "snapref_mode");
+            options.snapref.read_reference = get_bool(args, "snapref_reference");
+            options.snapref.lora_type      = get_string(args, "snapref_lora_type");
+            options.snapref.ref_lora_type  = get_string(args, "snapref_ref_lora_type");
+            if (args.count("snapref_strengths")) {
+                for (const auto& item : args.at("snapref_strengths").items) {
+                    options.snapref.strengths.push_back(item.scalar.get<float>());
+                }
+            }
+            if (!args.count("snapref_condition")) {
+                throw std::runtime_error("snapref_path needs snapref_condition (the encoded empty caption)");
+            }
+            options.snapref.condition = std::make_shared<SDCondition>(read_condition(args.at("snapref_condition").fields));
+        }
         if (args.count("transform")) {
             auto fn           = object<ScriptFunction>(args, "transform");
             auto captures     = args.count("transform_args") ? args.at("transform_args") : Value::dict({});

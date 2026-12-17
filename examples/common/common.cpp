@@ -1145,6 +1145,21 @@ ArgOptions SDGenerationParams::get_options() {
          0,
          &control_image_path},
         {"",
+         "--snapref",
+         "SnapRef adapter for Anima (snapref_v3.safetensors): the character of the reference picture(s) given with -r, without a LoRA",
+         0,
+         &snapref_path},
+        {"",
+         "--snapref-mode",
+         "SnapRef mode: cs (character and style, default) or char (character only)",
+         0,
+         &snapref_mode},
+        {"",
+         "--snapref-lora-type",
+         "SnapRef LoRA weights in memory: q8_0 (default), f16, bf16 or f32",
+         0,
+         &snapref_lora_type},
+        {"",
          "--control-video",
          "control video file (AVI, WebP or independent-frame VP8 WebM) or frame directory in filename order; "
          "files are sampled at the output FPS without audio",
@@ -1269,6 +1284,14 @@ ArgOptions SDGenerationParams::get_options() {
          "--control-strength",
          "strength to apply Control Net (default: 0.9). 1.0 corresponds to full destruction of information in init image",
          &control_strength},
+        {"",
+         "--snapref-strength",
+         "how much the SnapRef reference counts (default: 1 = as trained, 0..2)",
+         &snapref_strength},
+        {"",
+         "--snapref-mp",
+         "SnapRef reference pictures are shrunk to this many megapixels (default: 0.25; SnapRef in ComfyUI uses 1.0)",
+         &snapref_megapixels},
         {"",
          "--moe-boundary",
          "timestep boundary for Wan2.2 MoE model. (default: 0.875). Only enabled if `--high-noise-steps` is set to -1",
@@ -2683,6 +2706,11 @@ SDOptPtr SDGenerationParams::to_image_opt() {
     opt.set_image("control_image", control_image.get());
     opt.set_float("control_strength", control_strength);
     opt.set_string("control_type", control_type);
+    opt.set_string("snapref_path", snapref_path);
+    opt.set_string("snapref_mode", snapref_mode);
+    opt.set_string("snapref_lora_type", snapref_lora_type);
+    opt.set_float("snapref_strength", snapref_strength);
+    opt.set_float("snapref_megapixels", snapref_megapixels);
     opt.set_image("ip_adapter_image", ip_adapter_image.get());
     opt.set_float("ip_adapter_strength", ip_adapter_strength);
     if (hires_enabled.value_or(false))
