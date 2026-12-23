@@ -625,6 +625,7 @@ namespace sd::dgl {
              optional_list("snapref_strengths", Kind::Number), optional("snapref_reference", Kind::Boolean, true),
              choice("snapref_lora_type", {"q8_0", "f16", "bf16", "f32"}, "q8_0"),
              choice("snapref_ref_lora_type", {"q8_0", "f16", "bf16", "f32"}, "q8_0"),
+             optional("snapref_cache_id", Kind::String, ""),
              optional("snapref_condition", Kind::Dict),
              number("guidance", 0, 1000, 3.5), optional_list("skip_layers", Kind::Integer),
              optional("vace_context", Kind::Tensor), number("vace_strength", 0, 100, 1),

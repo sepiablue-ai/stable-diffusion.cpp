@@ -398,6 +398,7 @@ namespace sd::dgl::models {
                 snapref_params.strengths       = options.snapref.strengths;
                 snapref_params.read_reference  = options.snapref.read_reference;
                 snapref_params.lora_type       = options.snapref.lora_type;
+                snapref_params.cache_id        = options.snapref.cache_id;
                 snapref_params.ref_lora_type   = options.snapref.ref_lora_type;
                 snapref_params.context         = present(sc.c_crossattn);
                 snapref_params.t5_ids          = present(sc.c_t5_ids);

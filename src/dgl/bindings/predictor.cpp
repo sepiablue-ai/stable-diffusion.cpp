@@ -48,6 +48,7 @@ namespace sd::dgl {
         options.snapref.path      = get_string(args, "snapref_path");
         if (!options.snapref.path.empty()) {
             options.snapref.mode           = get_string(args, "snapref_mode");
+            options.snapref.cache_id       = get_string(args, "snapref_cache_id");
             options.snapref.read_reference = get_bool(args, "snapref_reference");
             options.snapref.lora_type      = get_string(args, "snapref_lora_type");
             options.snapref.ref_lora_type  = get_string(args, "snapref_ref_lora_type");

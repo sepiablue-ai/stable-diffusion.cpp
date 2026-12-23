@@ -24,6 +24,13 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -53,6 +60,8 @@ namespace Anima {
         std::string name;                  // cache prefix; the layer appends ".<block>.k" / ".v"
         std::vector<int64_t> ref_lengths;     // ATTEND: tokens of every cached reference, in order
         std::vector<std::string> ref_names;  // ATTEND: cache prefix of every reference, in order
+        std::vector<ggml_tensor*> ref_pe;    // ATTEND: RoPE of every reference (K is kept without it, so that it fits any size)
+        const std::map<std::string, ggml_tensor*>* files = nullptr;  // ATTEND: K/V mapped from files, by cache name
         ggml_type type     = GGML_TYPE_F16;
         ggml_tensor* mask  = nullptr;  // ATTEND: additive key bias [n_kv, 1] (log strength on the reference keys), or null
     };
@@ -61,6 +70,7 @@ namespace Anima {
         const SnapRefBlockLora* lora = nullptr;
         const SnapRefAttention* attn = nullptr;
         int block                    = 0;
+        bool last                    = false;
     };
 
     __STATIC_INLINE__ ggml_tensor* snapref_lora(ggml_context* ctx, const SnapRefLora* lora, ggml_tensor* x, ggml_tensor* out) {
@@ -74,6 +84,101 @@ namespace Anima {
         }
         return ggml_add(ctx, out, h);
     }
+
+    // K/V of one reference in a file (SD_SNAPREF_CACHE), mapped read-only: the reference pass runs once per picture, and
+    // the kernel can drop the pages when memory is short. Layout: a 4096-byte header, then k and v of every block.
+    class SnapRefFile {
+        ggml_context* ctx_            = nullptr;
+        ggml_backend_buffer_t buffer_ = nullptr;
+        void* map_                    = nullptr;
+        size_t size_                  = 0;
+
+    public:
+        static constexpr size_t HEADER = 4096;
+        SnapRefFile() = default;
+        SnapRefFile(const SnapRefFile&) = delete;
+        SnapRefFile& operator=(const SnapRefFile&) = delete;
+        ~SnapRefFile() {
+            if (buffer_) ggml_backend_buffer_free(buffer_);
+            if (ctx_) ggml_free(ctx_);
+#if defined(__linux__)
+            if (map_) munmap(map_, size_);
+#endif
+        }
+        size_t bytes() const { return size_; }
+
+        static std::string header(const std::string& id, int layers, int64_t dim, int64_t len) {
+            std::string h = "anima-snapref-kv/1 f16 " + std::to_string(layers) + " " + std::to_string(dim) + " " + std::to_string(len) + " " + id;
+            h.resize(HEADER, '\0');
+            return h;
+        }
+
+        bool open(const std::string& path, const std::string& id, const std::string& name, int layers, int64_t dim, int64_t len,
+                  std::map<std::string, ggml_tensor*>& out) {
+#if defined(__linux__)
+            const size_t part = size_t(dim * len) * sizeof(ggml_fp16_t);
+            const size_t want = HEADER + part * 2 * size_t(layers);
+            const int fd      = ::open(path.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || size_t(st.st_size) != want) {
+                close(fd);
+                return false;
+            }
+            void* p = mmap(nullptr, want, PROT_READ, MAP_SHARED, fd, 0);
+            close(fd);
+            if (p == MAP_FAILED) return false;
+            map_  = p;
+            size_ = want;
+            if (memcmp(p, header(id, layers, dim, len).data(), HEADER) != 0) return false;
+            madvise(p, want, MADV_WILLNEED);
+            auto* base = static_cast<uint8_t*>(p) + HEADER;
+            ctx_       = ggml_init({ggml_tensor_overhead() * (size_t(layers) * 2 + 8), nullptr, true});
+            buffer_    = ggml_backend_cpu_buffer_from_ptr(base, want - HEADER);
+            if (!ctx_ || !buffer_) return false;
+            size_t pos = 0;
+            for (int b = 0; b < layers; ++b) {
+                for (const char* s : {".k", ".v"}) {
+                    auto* t = ggml_new_tensor_2d(ctx_, GGML_TYPE_F16, dim, len);
+                    if (ggml_backend_tensor_alloc(buffer_, t, base + pos) != GGML_STATUS_SUCCESS) return false;
+                    out[name + "." + std::to_string(b) + s] = t;
+                    pos += part;
+                }
+            }
+            return true;
+#else
+            return false;
+#endif
+        }
+
+        // Written under another name first, so that an interrupted run never leaves a broken file.
+        template <typename Get>
+        static bool save(const std::string& path, const std::string& id, int layers, int64_t dim, int64_t len, Get get) {
+#if defined(__linux__)
+            const std::string tmp = path + ".tmp" + std::to_string(getpid());
+            FILE* f               = fopen(tmp.c_str(), "wb");
+            if (!f) return false;
+            const std::string h = header(id, layers, dim, len);
+            bool ok             = fwrite(h.data(), 1, h.size(), f) == h.size();
+            std::vector<uint8_t> raw(size_t(dim * len) * sizeof(ggml_fp16_t));
+            for (int b = 0; ok && b < layers; ++b) {
+                for (const char* s : {".k", ".v"}) {
+                    ggml_tensor* t = get(std::to_string(b) + s);
+                    ok             = ok && t != nullptr && ggml_nbytes(t) == raw.size();
+                    if (!ok) break;
+                    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+                    ok = fwrite(raw.data(), 1, raw.size(), f) == raw.size();
+                }
+            }
+            ok = (fclose(f) == 0) && ok;
+            ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
+            if (!ok) remove(tmp.c_str());
+            return ok;
+#else
+            return false;
+#endif
+        }
+    };
 
     // Reads the matrices one tensor at a time from the safetensors file (never the whole file), so the large
     // reference LoRA can be loaded for the reference pass and dropped right after it.

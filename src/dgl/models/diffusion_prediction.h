@@ -43,6 +43,7 @@ namespace sd::dgl::models {
         bool read_reference       = true;
         std::string lora_type     = "q8_0";
         std::string ref_lora_type = "q8_0";
+        std::string cache_id;
         std::shared_ptr<SDCondition> condition;  // empty caption
     };
 

@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_VAE_TAE_HPP__
 #define __SD_MODEL_VAE_TAE_HPP__
 
+#include <algorithm>
 #include "core/ggml_extend.h"
 #include "core/ggml_runner.h"
 #include "core/rng.hpp"
@@ -229,6 +230,8 @@ public:
         : stride(stride) {
         blocks["conv"] = std::shared_ptr<GGMLBlock>(new Conv2d(channels, channels * stride, {1, 1}, {1, 1}, {0, 0}, {1, 1}, false));
     }
+
+    int get_stride() const { return stride; }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         auto conv = std::dynamic_pointer_cast<UnaryBlock>(blocks["conv"]);
@@ -490,11 +493,42 @@ public:
 
         h         = first_conv->forward(ctx, h);
         h         = ggml_relu_inplace(ctx->ggml_ctx, h);
-        int index = 3;
+
+        // The first t_upscale - 1 output frames are dropped at the end. Work out, from the last layer back,
+        // the first frame each layer has to compute for the frames that are kept, and skip the ones before it.
+        // A MemBlock also reads the frame before each frame it computes.
+        std::vector<int> stage_first(num_layers);  // first frame wanted from the MemBlocks of a stage
+        std::vector<int> grow_skip(num_layers);    // frames to drop right after TGrow
+        int first_wanted = t_upscale - 1;
+        for (int i = num_layers - 1; i >= 0; i--) {
+            auto grow      = std::dynamic_pointer_cast<TGrow>(blocks[std::to_string(3 + i * (num_blocks + 3) + num_blocks + 1)]);
+            int stride     = grow->get_stride();
+            stage_first[i] = first_wanted / stride;
+            grow_skip[i]   = first_wanted % stride;
+            first_wanted   = std::max(0, stage_first[i] - num_blocks);
+        }
+        auto drop_frames = [&](ggml_tensor* t, int n) {
+            if (n == 0) {
+                return t;
+            }
+            return ggml_view_4d(ctx->ggml_ctx, t, t->ne[0], t->ne[1], t->ne[2], t->ne[3] - n, t->nb[1], t->nb[2], t->nb[3], n * t->nb[3]);
+        };
+
+        h           = drop_frames(h, first_wanted);
+        int h_first = first_wanted;  // frame number of the first frame in h
+        int index   = 3;
         for (int i = 0; i < num_layers; i++) {
             for (int j = 0; j < num_blocks; j++) {
-                auto mem = ggml_ext_pad_ext(ctx, h, 0, 0, 0, 0, 0, 0, 1, 0);
-                mem      = ggml_view_4d(ctx->ggml_ctx, mem, h->ne[0], h->ne[1], h->ne[2], h->ne[3], h->nb[1], h->nb[2], h->nb[3], 0);
+                int first = std::max(0, stage_first[i] - (num_blocks - 1 - j));
+                ggml_tensor* mem;
+                if (first > h_first) {
+                    mem     = ggml_view_4d(ctx->ggml_ctx, h, h->ne[0], h->ne[1], h->ne[2], h->ne[3] - (first - h_first), h->nb[1], h->nb[2], h->nb[3], (first - h_first - 1) * h->nb[3]);
+                    h       = drop_frames(h, first - h_first);
+                    h_first = first;
+                } else {
+                    mem = ggml_ext_pad_ext(ctx, h, 0, 0, 0, 0, 0, 0, 1, 0);
+                    mem = ggml_view_4d(ctx->ggml_ctx, mem, h->ne[0], h->ne[1], h->ne[2], h->ne[3], h->nb[1], h->nb[2], h->nb[3], 0);
+                }
                 if (is_wide) {
                     auto block = std::dynamic_pointer_cast<WideMemBlock>(blocks[std::to_string(index++)]);
                     h          = block->forward(ctx, h, mem);
@@ -507,7 +541,8 @@ public:
             index++;
             h          = ggml_upscale(ctx->ggml_ctx, h, 2, GGML_SCALE_MODE_NEAREST);
             auto block = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
-            h          = block->forward(ctx, h);
+            h          = drop_frames(block->forward(ctx, h), grow_skip[i]);
+            h_first    = i + 1 < num_layers ? std::max(0, stage_first[i + 1] - num_blocks) : t_upscale - 1;
             block      = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
             h          = block->forward(ctx, h);
         }
@@ -518,8 +553,7 @@ public:
         if (patch_size > 1) {
             h = unpatchify(ctx, h, patch_size, 1);
         }
-        // shape(W, H, 3, (t_upscale - 1) + T) => shape(W, H, 3, T)
-        h = ggml_view_4d(ctx->ggml_ctx, h, h->ne[0], h->ne[1], h->ne[2], h->ne[3] - (t_upscale - 1), h->nb[1], h->nb[2], h->nb[3], (t_upscale - 1) * h->nb[3]);
+        // The t_upscale - 1 leading frames are already gone.
         return h;
     }
 };

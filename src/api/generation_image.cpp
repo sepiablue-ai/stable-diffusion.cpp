@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 
 #include "core/file_access.h"
 #include "core/image_geometry.h"
@@ -14,6 +15,32 @@ namespace sd::api {
                (sd_version_is_qwen_image(version) && version != VERSION_QWEN_IMAGE_2_1) ||
                sd_version_is_mage_flow(version) || sd_version_is_longcat(version) ||
                sd_version_is_z_image(version) || sd_version_is_boogu_image(version);
+    }
+
+    // Names what a saved SnapRef reference depends on besides the picture: the model, the adapter and the LoRAs in use.
+    static std::string snapref_cache_id(const GenerationTemplate& request) {
+        const auto& model = request.context.model.config.context;
+        std::string id;
+        auto add_file = [&](const char* path) {
+            if (path == nullptr || *path == 0) return;
+            std::error_code size_error, time_error;
+            const auto file = std::filesystem::u8path(path);
+            const auto size = std::filesystem::file_size(file, size_error);
+            const auto time = std::filesystem::last_write_time(file, time_error);
+            id += std::string(path) + "|" + std::to_string(size_error ? 0 : size) + "|" +
+                  std::to_string(time_error ? 0 : (long long)time.time_since_epoch().count()) + "\n";
+        };
+        add_file(model.model_path);
+        add_file(model.diffusion_model_path);
+        id += std::to_string(int(model.wtype)) + "|" + (model.tensor_type_rules ? model.tensor_type_rules : "") + "\n";
+        add_file(request.image.snapref_path);
+        for (uint32_t i = 0; i < request.image.lora_count; ++i) {
+            add_file(request.image.loras[i].path);
+            id += std::to_string(request.image.loras[i].multiplier) + "\n";
+        }
+        uint64_t h = 1469598103934665603ull;
+        for (char c : id) h = (h ^ uint64_t(uint8_t(c))) * 1099511628211ull;
+        return std::to_string(h);
     }
 
     static std::string reference_pixels(GenerationTemplate& request, const sd_tensor_t* tensor, size_t index, bool encode) {
@@ -137,7 +164,8 @@ namespace sd::api {
             for (size_t i = 0; i < refs.size(); ++i)
                 strengths += (i ? ", " : "") + std::to_string(request.image.snapref_strength);
             std::string options = ", snapref_path = " + literal(std::string(request.image.snapref_path)) +
-                                  ", snapref_strengths = [" + strengths + "], snapref_condition = snapref_text";
+                                  ", snapref_strengths = [" + strengths + "], snapref_condition = snapref_text" +
+                                  ", snapref_cache_id = " + literal(snapref_cache_id(request));
             if (request.image.snapref_mode && *request.image.snapref_mode)
                 options += ", snapref_mode = " + literal(std::string(request.image.snapref_mode));
             if (request.image.snapref_lora_type && *request.image.snapref_lora_type)

@@ -1,5 +1,8 @@
 #include "core/execution_engine.h"
 
+#if defined(__linux__)
+#include <malloc.h>
+#endif
 #include <algorithm>
 #include <exception>
 #include <unordered_set>
@@ -965,6 +968,9 @@ namespace sd {
         for (auto backend : session.extra_backends_) {
             sd_backend_clear_buffer_cache(backend);
         }
+#if defined(__GLIBC__)
+        malloc_trim(0);  // freed blocks inside the heap go back to the system before the next model needs the memory
+#endif
         session.started_ = false;
     }
 

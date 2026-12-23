@@ -60,6 +60,7 @@ struct AnimaSnapRefParams {
     std::vector<float> strengths;        // per reference picture; 1 = as trained
     bool read_reference = true;          // false: the negative branch (target LoRA only, no reference)
     std::string lora_type     = "q8_0";  // target LoRA in memory: q8_0, f16, bf16 or f32
+    std::string cache_id;                // the files behind the K/V (model, adapter, LoRAs): names the file in SD_SNAPREF_CACHE
     std::string ref_lora_type = "q8_0";  // reference LoRA (loaded only for the reference pass)
     const sd::Tensor<float>* context     = nullptr;  // condition of an empty caption
     const sd::Tensor<int32_t>* t5_ids    = nullptr;

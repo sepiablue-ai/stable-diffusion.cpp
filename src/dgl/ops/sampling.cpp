@@ -8,6 +8,7 @@
 #include "dgl/ops/predictor.h"
 #include "dgl/ops/sampling_observer.h"
 #include "dgl/run_events.h"
+#include "model/diffusion/anima_lowmem.hpp"
 #include "runtime/denoiser.hpp"
 
 namespace sd::dgl::ops {
@@ -59,6 +60,10 @@ namespace sd::dgl::ops {
         LOG_INFO("sampling started: method=%s, steps=%zu", options.method.c_str(), sigmas.size() - 1);
         auto& model                  = prediction_run.dit();
         const auto& parameterization = prediction_run.parameterization();
+        Anima::lowmem_schedule().clear();
+        for (size_t i = 0; i + 1 < sigmas.size(); ++i) {
+            Anima::lowmem_schedule().push_back(parameterization.timestep(sigmas[i]));
+        }
         sd::ParallelScope tensor_scope(model.tensor_executor.get());
         const Tensor<float> empty;
         const auto& mask         = options.denoise_mask ? *options.denoise_mask : empty;
