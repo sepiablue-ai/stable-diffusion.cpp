@@ -207,7 +207,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     SDAttentionType attn_type   = SDAttentionType::DEFAULT,
                                     float kv_scale              = 1.0f,
                                     bool* used_flash_attn       = nullptr,
-                                    int64_t sparse_exact_prefix = -1);
+                                    int64_t sparse_exact_prefix = -1,
+                                    ggml_tensor* sinks          = nullptr);  // [n_head], flash attention only
 
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]

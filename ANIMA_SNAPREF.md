@@ -30,6 +30,9 @@ differs, so its images differ very slightly from upstream's.
 | `SD_SNAPREF_CACHE=DIR` | save what is read from a reference picture in DIR (an existing directory, about 220 MB per picture) and reuse it; nothing in sd-cli deletes these files |
 | `SD_ANIMA_LOWMEM=0` | turn the low-memory sampling off |
 | `SD_ANIMA_RAM_MB=N` | memory for the weights while sampling (default: available memory − 300 MB) |
+| `SD_ANIMA_TRIM_TEXT=0` | keep the zero rows that pad the text (they are left out otherwise; the rounding differs very slightly) |
+| `SD_TAE_BAND_MB=N` | size of the largest buffer when the tiny video VAE decodes in bands on a CPU (default 64, 0: no bands; the image is the same) |
+| `SD_FA_BF16=0` | turn off the AVX-512 BF16 flash-attention path (default on when the CPU supports AVX-512 BF16) |
 
 ## What was changed
 
@@ -44,8 +47,9 @@ differs, so its images differ very slightly from upstream's.
   stream the blocks that do not fit in memory from the disk. `execution_engine.cpp` gives freed memory back to the system.
 - Speed: `tae.hpp` skips the frames the tiny VAE would throw away, `modulate.cpp` uses SIMD, and `anima_snapref.hpp` /
   `anima.hpp` save and reuse the reference K/V.
-- ggml: flash attention packs K/V once (`ops.cpp`, `simd-gemm.h`). ggml is a submodule, so this change is not in this
-  repository but in `patches/ggml_attention.patch` of anima-cpu; apply it inside `ggml`. It does not change the images.
+- ggml: flash attention packs K/V once (`ops.cpp`, `simd-gemm.h`, `patches/ggml_attention.patch`), plus CPU optimizations
+  in `patches/ggml_cpu_opt.patch` (sequential tiled `im2col`, AVX-512/AVX2 `quantize_row_q8_K`, AVX-512 BF16 flash attention,
+  and hoisted SoftMax reduction). ggml is a submodule, so apply both patches inside `ggml` in that order.
 
 Checked against the SnapRef ComfyUI node (anima-base v1.0, same seed and settings): the images differ as little as
 upstream sd.cpp and ComfyUI differ without SnapRef (PSNR 35.1 dB vs 34.6 dB).

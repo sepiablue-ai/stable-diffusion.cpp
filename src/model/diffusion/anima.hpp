@@ -218,7 +218,8 @@ namespace Anima {
                              ggml_tensor* pe_q                  = nullptr,
                              ggml_tensor* pe_k                  = nullptr,
                              const SnapRefBlockState* snapref   = nullptr,
-                             bool cross                         = false) {
+                             bool cross                         = false,
+                             ggml_tensor* sinks                 = nullptr) {
             if (encoder_hidden_states == nullptr) {
                 encoder_hidden_states = hidden_states;
             }
@@ -324,7 +325,11 @@ namespace Anima {
                                                      num_heads,
                                                      nullptr,
                                                      false,
-                                                     ctx->attn_type);
+                                                     ctx->attn_type,
+                                                     1.0f,
+                                                     nullptr,
+                                                     -1,
+                                                     sinks);
             }
 
             auto out = out_proj->forward(ctx, attn_out);
@@ -489,7 +494,8 @@ namespace Anima {
                              ggml_tensor* embedded_timestep,
                              ggml_tensor* temb,
                              ggml_tensor* image_pe,
-                             const SnapRefBlockState* snapref = nullptr, ggml_tensor** mods = nullptr) {
+                             const SnapRefBlockState* snapref = nullptr, ggml_tensor** mods = nullptr,
+                             ggml_tensor* text_sinks = nullptr) {
             auto norm1 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_self_attn"]);
             auto attn1 = std::dynamic_pointer_cast<AnimaAttention>(blocks["self_attn"]);
             auto norm2 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_cross_attn"]);
@@ -505,7 +511,7 @@ namespace Anima {
             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate1));
 
             auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[1] : nullptr);
-            h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr, snapref, true);
+            h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr, snapref, true, text_sinks);
             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate2));
 
             auto [normed3, gate3] = norm3->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[2] : nullptr);
@@ -632,7 +638,8 @@ namespace Anima {
                              const SnapRefAttention* snapref_attn            = nullptr,
                              ggml_tensor* snapref_mode_embed                 = nullptr,
                              ggml_tensor* mod_table                          = nullptr,
-                             LowMemStream* stream                            = nullptr) {
+                             LowMemStream* stream                            = nullptr,
+                             ggml_tensor* text_sinks                         = nullptr) {
             GGML_ASSERT(x->ne[3] == 1);
 
             auto x_embedder       = std::dynamic_pointer_cast<XEmbedder>(blocks["x_embedder"]);
@@ -692,7 +699,7 @@ namespace Anima {
                         mods[m] = ggml_view_2d(ctx->ggml_ctx, mod_table, mod_table->ne[0], 1, mod_table->nb[1], (i * 3 + m) * mod_table->nb[1]);
                     }
                 }
-                x = block->forward(ctx, x, encoder_hidden_states, embedded_timestep, temb, image_pe, snapref, mod_table != nullptr ? mods : nullptr);
+                x = block->forward(ctx, x, encoder_hidden_states, embedded_timestep, temb, image_pe, snapref, mod_table != nullptr ? mods : nullptr, text_sinks);
                 if (stream != nullptr && stream->active()) {
                     x = ggml_map_custom1_inplace(ctx->ggml_ctx, x, LowMemStream::after_block, 1, stream->tag(i));
                 }
@@ -811,7 +818,8 @@ namespace Anima {
                                  const sd::Tensor<float>& t5_weights_tensor               = {},
                                  const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
                                  const SnapRefRun* snapref                                = nullptr,
-                                 const sd::Tensor<float>* mod_table                       = nullptr) {
+                                 const sd::Tensor<float>* mod_table                       = nullptr,
+                                 const sd::Tensor<float>* text_sinks                      = nullptr) {
             ggml_tensor* x          = make_input(x_tensor);
             ggml_tensor* timesteps  = make_input(timesteps_tensor);
             ggml_tensor* context    = make_optional_input(context_tensor);
@@ -891,10 +899,37 @@ namespace Anima {
                                           attn_ptr,
                                           snapref ? snapref->mode_embed : nullptr,
                                           mod_table ? make_input(*mod_table) : nullptr,
-                                          mod_table ? &lowmem_.stream : nullptr);
+                                          mod_table ? &lowmem_.stream : nullptr,
+                                          text_sinks && !text_sinks->empty() ? make_input(*text_sinks) : nullptr);
 
             ggml_build_forward_expand(gf, out);
             return gf;
+        }
+
+        // The text is padded to 512 rows with zeros. K and V of a zero row are zero (no bias, RMS norm), so each one adds
+        // exp(0) = 1 to the softmax sum of cross-attention and nothing to its result. Drops these rows from the text and
+        // returns what stands for all of them: one sink per head with the score ln(rows dropped).
+        sd::Tensor<float> trim_padding(sd::Tensor<float>& text) {
+            static const bool on = [] {
+                const char* e = std::getenv("SD_ANIMA_TRIM_TEXT");
+                return e == nullptr || std::string(e) != "0";
+            }();
+            const auto shape = text.shape();
+            if (!on || attention_type() != SDAttentionType::FLASH || !sd_backend_is_cpu(runtime_backend) || shape.size() < 2 ||
+                text.numel() != shape[0] * shape[1]) {
+                return {};
+            }
+            const int64_t width = shape[0], rows = shape[1];
+            const auto* data = text.data();
+            int64_t kept     = rows;
+            while (kept > 1 && std::all_of(data + (kept - 1) * width, data + kept * width, [](float v) { return v == 0.0f; })) kept--;
+            if (kept == rows) return {};
+            auto kept_shape = shape;
+            kept_shape[1]   = kept;
+            text            = sd::Tensor<float>(kept_shape, std::vector<float>(data, data + kept * width));
+            LOG_INFO("Anima: %d of %d text rows are padding and left out", int(rows - kept), int(rows));
+            const int64_t heads = config.num_heads;
+            return sd::Tensor<float>({heads}, std::vector<float>(size_t(heads), std::log(float(rows - kept))));
         }
 
         // Runs once what does not depend on the image (the LLM adapter, the adaLN modulations of every step), then lets
@@ -905,7 +940,8 @@ namespace Anima {
                             const sd::Tensor<int32_t>& t5_ids,
                             const sd::Tensor<float>& t5_weights,
                             const sd::Tensor<float>** table,
-                            const sd::Tensor<float>** adapted) {
+                            const sd::Tensor<float>** adapted,
+                            const sd::Tensor<float>** sinks) {
             if (timesteps.numel() != 1 || context.empty()) return false;
             bool ran = false;
             if (t5_ids.empty()) {
@@ -935,10 +971,13 @@ namespace Anima {
                     auto out = take_or_empty(GGMLRunner::compute(graph, n_threads, false));
                     if (out.empty()) return false;
                     if (lowmem_.contexts.size() >= 8) lowmem_.contexts.clear();
+                    if (lowmem_.sinks.size() >= 8) lowmem_.sinks.clear();
+                    lowmem_.sinks[key] = trim_padding(out);
                     it  = lowmem_.contexts.emplace(key, std::move(out)).first;
                     ran = true;
                 }
                 *adapted = &it->second;
+                *sinks   = &lowmem_.sinks[key];
             }
             std::vector<float> todo = lowmem_schedule();
             todo.push_back(timesteps.values()[0]);
@@ -982,9 +1021,10 @@ namespace Anima {
             if ((snapref == nullptr || snapref->attn.mode != SnapRefAttention::Mode::RECORD) && LowMemState::enabled()) {
                 const sd::Tensor<float>* table   = nullptr;
                 const sd::Tensor<float>* adapted = nullptr;
-                if (lowmem_prepare(n_threads, timesteps, context, t5_ids, t5_weights, &table, &adapted)) {
+                const sd::Tensor<float>* sinks   = nullptr;
+                if (lowmem_prepare(n_threads, timesteps, context, t5_ids, t5_weights, &table, &adapted, &sinks)) {
                     auto graph = [&]() -> ggml_cgraph* {
-                        return build_graph(x, timesteps, *adapted, {}, {}, ref_latents, snapref, table);
+                        return build_graph(x, timesteps, *adapted, {}, {}, ref_latents, snapref, table, sinks);
                     };
                     return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), x.dim());
                 }

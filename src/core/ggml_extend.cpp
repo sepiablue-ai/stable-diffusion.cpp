@@ -726,7 +726,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     SDAttentionType attn_type,
                                     float kv_scale,
                                     bool* used_flash_attn,
-                                    int64_t sparse_exact_prefix) {
+                                    int64_t sparse_exact_prefix,
+                                    ggml_tensor* sinks) {
     auto ctx     = runner_ctx->ggml_ctx;
     auto backend = runner_ctx->backend;
     if (runner_ctx->attn_scale > 0.f) {
@@ -829,6 +830,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         }
 
         auto out = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
+        ggml_flash_attn_ext_add_sinks(out, sinks);
         if (!ggml_backend_supports_op(backend, out)) {
             return nullptr;
         }
@@ -871,6 +873,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     }
 
     if (kqv == nullptr) {
+        GGML_ASSERT(sinks == nullptr);
         // if (flash_attn) {
         //     LOG_VERBOSE("fallback to default attention, L_q:%d L_k:%d n_head:%d C:%d d_head:%d N:%d", L_q, L_k, n_head, C, d_head, N);
         // }

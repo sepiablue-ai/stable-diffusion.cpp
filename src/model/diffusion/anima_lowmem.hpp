@@ -77,6 +77,7 @@ namespace Anima {
 
     struct LowMemState {
         std::unordered_map<uint64_t, sd::Tensor<float>> contexts;
+        std::unordered_map<uint64_t, sd::Tensor<float>> sinks;  // of the padding left out of a context
         std::map<float, sd::Tensor<float>> tables;
         LowMemStream stream;
 

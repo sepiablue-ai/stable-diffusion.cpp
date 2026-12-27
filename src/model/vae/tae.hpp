@@ -2,6 +2,7 @@
 #define __SD_MODEL_VAE_TAE_HPP__
 
 #include <algorithm>
+#include <cstdlib>
 #include "core/ggml_extend.h"
 #include "core/ggml_runner.h"
 #include "core/rng.hpp"
@@ -436,6 +437,64 @@ public:
     }
 };
 
+// On the CPU the decoder works on bands of rows, so that only one band's convolution buffers exist at a time. Each band
+// takes the few rows around it that its convolutions reach, and only the rows that saw all their neighbours are kept:
+// the result is that of the whole picture. SD_TAE_BAND_MB sets the size of a band's largest buffer (0: no bands).
+struct TAEBands {
+    static int64_t budget() {
+        static const int64_t bytes = [] {
+            const char* e = std::getenv("SD_TAE_BAND_MB");
+            return int64_t(e != nullptr ? std::max(0, std::atoi(e)) : 64) << 20;
+        }();
+        return bytes;
+    }
+
+    static bool enabled(GGMLRunnerContext* ctx) {
+        return budget() > 0 && sd_backend_is_cpu(ctx->backend) && !ctx->circular_y_enabled;
+    }
+
+    // rows per band when a row of the input costs bytes_per_row in the largest buffer
+    static int64_t rows(GGMLRunnerContext* ctx, int64_t bytes_per_row, int halo) {
+        if (!enabled(ctx)) return 0;
+        return std::max<int64_t>(4 * halo, budget() / std::max<int64_t>(1, bytes_per_row));
+    }
+
+    // fn: rows [a, b) of the inputs -> their rows * scale of the output; halo: input rows it reaches on each side
+    // an input that is nullptr stands for zeros of the shape of the first one
+    template <typename F>
+    static ggml_tensor* run(GGMLRunnerContext* ctx, const std::vector<ggml_tensor*>& in, int64_t band, int halo, int scale, F&& fn) {
+        const int64_t H = in[0]->ne[1];
+        auto fill       = [&](std::vector<ggml_tensor*> part) {
+            for (auto*& t : part) {
+                if (t == nullptr) t = ggml_ext_zeros(ctx, part[0]->ne[0], part[0]->ne[1], part[0]->ne[2], part[0]->ne[3]);
+            }
+            return part;
+        };
+        if (band <= 0 || H <= band + 2 * halo) return fn(fill(in));
+        const int64_t n = (H + band - 1) / band;
+        std::vector<ggml_tensor*> outs;
+        for (int64_t i = 0; i < n; i++) {
+            const int64_t y0 = H * i / n, y1 = H * (i + 1) / n;
+            const int64_t a = std::max<int64_t>(0, y0 - halo), b = std::min(H, y1 + halo);
+            std::vector<ggml_tensor*> part;
+            for (auto* t : in) part.push_back(t ? ggml_ext_slice(ctx, t, 1, a, b) : nullptr);
+            outs.push_back(ggml_ext_slice(ctx, fn(fill(part)), 1, (y0 - a) * scale, (y1 - a) * scale));
+        }
+        return ggml_ext_vec_concat(ctx, outs, 1);
+    }
+
+    // A MemBlock, one frame at a time: fewer, higher bands for the same buffer. past is the frame before the first one of x
+    // (nullptr: zeros); the later frames read the one before them in x.
+    template <typename F>
+    static ggml_tensor* run_frames(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* past, int64_t band, int halo, F&& fn) {
+        std::vector<ggml_tensor*> outs;
+        for (int64_t t = 0; t < x->ne[3]; t++) {
+            outs.push_back(run(ctx, {ggml_ext_slice(ctx, x, 3, t, t + 1, false), t ? ggml_ext_slice(ctx, x, 3, t - 1, t, false) : past}, band, halo, 1, fn));
+        }
+        return ggml_ext_vec_concat(ctx, outs, 3);
+    }
+};
+
 class TinyVideoDecoder : public UnaryBlock {
     int z_channels               = 4;
     int out_channels             = 3;
@@ -520,6 +579,24 @@ public:
         for (int i = 0; i < num_layers; i++) {
             for (int j = 0; j < num_blocks; j++) {
                 int first = std::max(0, stage_first[i] - (num_blocks - 1 - j));
+                auto block         = blocks[std::to_string(index++)];
+                auto forward_block = [&](const std::vector<ggml_tensor*>& in) {
+                    if (is_wide) {
+                        return std::dynamic_pointer_cast<WideMemBlock>(block)->forward(ctx, in[0], in[1]);
+                    }
+                    return std::dynamic_pointer_cast<MemBlock>(block)->forward(ctx, in[0], in[1]);
+                };
+                if (TAEBands::enabled(ctx)) {
+                    ggml_tensor* past = nullptr;
+                    if (first > h_first) {
+                        past    = ggml_ext_slice(ctx, h, 3, first - h_first - 1, first - h_first, false);
+                        h       = drop_frames(h, first - h_first);
+                        h_first = first;
+                    }
+                    const int64_t cost = 9 * 2 * h->ne[2] * h->ne[0] * 2;  // F16 im2col of x and past, 3x3
+                    h                  = TAEBands::run_frames(ctx, h, past, TAEBands::rows(ctx, cost, 3), 3, forward_block);
+                    continue;
+                }
                 ggml_tensor* mem;
                 if (first > h_first) {
                     mem     = ggml_view_4d(ctx->ggml_ctx, h, h->ne[0], h->ne[1], h->ne[2], h->ne[3] - (first - h_first), h->nb[1], h->nb[2], h->nb[3], (first - h_first - 1) * h->nb[3]);
@@ -529,27 +606,29 @@ public:
                     mem = ggml_ext_pad_ext(ctx, h, 0, 0, 0, 0, 0, 0, 1, 0);
                     mem = ggml_view_4d(ctx->ggml_ctx, mem, h->ne[0], h->ne[1], h->ne[2], h->ne[3], h->nb[1], h->nb[2], h->nb[3], 0);
                 }
-                if (is_wide) {
-                    auto block = std::dynamic_pointer_cast<WideMemBlock>(blocks[std::to_string(index++)]);
-                    h          = block->forward(ctx, h, mem);
-                } else {
-                    auto block = std::dynamic_pointer_cast<MemBlock>(blocks[std::to_string(index++)]);
-                    h          = block->forward(ctx, h, mem);
-                }
+                h = forward_block({h, mem});
             }
             // upsample
             index++;
-            h          = ggml_upscale(ctx->ggml_ctx, h, 2, GGML_SCALE_MODE_NEAREST);
-            auto block = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
-            h          = drop_frames(block->forward(ctx, h), grow_skip[i]);
-            h_first    = i + 1 < num_layers ? std::max(0, stage_first[i + 1] - num_blocks) : t_upscale - 1;
-            block      = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
-            h          = block->forward(ctx, h);
+            auto grow       = std::dynamic_pointer_cast<TGrow>(blocks[std::to_string(index++)]);
+            auto conv       = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
+            const bool last = i + 1 == num_layers;
+            auto last_conv  = last ? std::dynamic_pointer_cast<Conv2d>(blocks[std::to_string(index + 1)]) : nullptr;
+            const int skip  = grow_skip[i];
+            // the last stage goes on to the picture in the same bands: 2 output rows of reach, 1 input row
+            const int64_t cost = 9 * h->ne[2] * (2 * h->ne[0]) * 2 * std::max<int64_t>(1, h->ne[3] * grow->get_stride() - skip) * 2;
+            h                  = TAEBands::run(ctx, {h}, TAEBands::rows(ctx, cost, 1), 1, 2, [&](const std::vector<ggml_tensor*>& in) {
+                auto y = ggml_upscale(ctx->ggml_ctx, in[0], 2, GGML_SCALE_MODE_NEAREST);
+                y      = drop_frames(grow->forward(ctx, y), skip);
+                y      = conv->forward(ctx, y);
+                if (last) {
+                    y = ggml_relu_inplace(ctx->ggml_ctx, y);
+                    y = last_conv->forward(ctx, y);
+                }
+                return y;
+            });
+            h_first = last ? t_upscale - 1 : std::max(0, stage_first[i + 1] - num_blocks);
         }
-        h = ggml_relu_inplace(ctx->ggml_ctx, h);
-
-        auto last_conv = std::dynamic_pointer_cast<Conv2d>(blocks[std::to_string(++index)]);
-        h              = last_conv->forward(ctx, h);
         if (patch_size > 1) {
             h = unpatchify(ctx, h, patch_size, 1);
         }
@@ -914,8 +993,8 @@ struct TinyVideoAutoEncoder : public VAE {
     }
 
     ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
-        ggml_cgraph* gf  = decode_graph && is_wide ? ggml_new_graph_custom(compute_ctx, 4096, false)
-                                                   : ggml_new_graph(compute_ctx);
+        ggml_cgraph* gf  = decode_graph && (is_wide || TAEBands::budget() > 0) ? ggml_new_graph_custom(compute_ctx, 32768, false)
+                                                                               : ggml_new_graph(compute_ctx);
         ggml_tensor* z   = make_input(z_tensor);
         auto runner_ctx  = get_context();
         ggml_tensor* out = decode_graph ? taehv.decode(&runner_ctx, z) : taehv.encode(&runner_ctx, z);
