@@ -8,6 +8,8 @@ namespace sd_cpu {
         register_w4(device);
         register_rope(device);
         register_modulate(device);
+        register_dit_block(device);
+        register_conv_block(device);
     }
 
 }

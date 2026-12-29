@@ -1449,6 +1449,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
             });
         }
 
+        int progress_wait_ms = 1;
         while (log_progress) {
             size_t current_idx = tensor_idx.load();
             if (current_idx >= tensors_to_process.size() || failed) {
@@ -1460,7 +1461,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                   static_cast<int>(total_tensors_to_process),
                                   bytes_processed.load(),
                                   elapsed_seconds);
-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
+            // look again soon at first: mapped tensors are ready at once
+            std::this_thread::sleep_for(std::chrono::milliseconds(progress_wait_ms));
+            progress_wait_ms = std::min(progress_wait_ms * 2, total_tensors_to_process <= 4 ? 10 : 200);
         }
 
         for (auto& w : workers) {

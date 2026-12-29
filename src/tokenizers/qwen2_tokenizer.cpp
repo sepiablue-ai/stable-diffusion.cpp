@@ -10,39 +10,17 @@ void Qwen2Tokenizer::load_from_merges(const std::string& merges_utf8_str) {
         byte_decoder[pair.second] = pair.first;
     }
 
-    std::vector<std::u32string> merges = split_utf32(merges_utf8_str);
-    LOG_DEBUG("merges size %zu", merges.size());
-    std::vector<std::pair<std::u32string, std::u32string>> merge_pairs;
-    for (const auto& merge : merges) {
-        size_t space_pos = merge.find(' ');
-        merge_pairs.emplace_back(merge.substr(0, space_pos), merge.substr(space_pos + 1));
-    }
-
-    std::vector<std::u32string> tokens;
+    std::vector<std::u32string> bytes, specials;
     for (const auto& pair : byte_unicode_pairs) {
-        tokens.push_back(pair.second);
-    }
-    for (const auto& merge : merge_pairs) {
-        tokens.push_back(merge.first + merge.second);
+        bytes.push_back(pair.second);
     }
     for (auto& special_token : special_tokens) {
-        tokens.push_back(utf8_to_utf32(special_token));
+        specials.push_back(utf8_to_utf32(special_token));
     }
-
-    int i = 0;
-    for (const auto& token : tokens) {
-        encoder[token] = i;
-        decoder[i]     = token;
-        i++;
-    }
-    encoder_len = i;
-    LOG_DEBUG("vocab size: %d", encoder_len);
-
-    int rank = 0;
-    for (const auto& merge : merge_pairs) {
-        bpe_ranks[merge] = rank++;
-    }
-    bpe_len = rank;
+    table.build(bytes, merges_utf8_str, specials);
+    encoder_len = table.tokens();
+    bpe_len     = table.merges();
+    LOG_DEBUG("vocab size: %d, merges size %d", encoder_len, bpe_len);
 }
 
 static const std::vector<std::string>& qwen2_special_tokens() {

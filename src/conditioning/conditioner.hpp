@@ -1,6 +1,7 @@
 #ifndef __SD_CONDITIONING_CONDITIONER_HPP__
 #define __SD_CONDITIONING_CONDITIONER_HPP__
 
+#include <future>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -1660,7 +1661,18 @@ struct AnimaConditioner : public Conditioner {
     bool supports_prompt_formatting() const override { return true; }
 
     std::shared_ptr<Tokenizer> qwen_tokenizer;
-    T5UniGramTokenizer t5_tokenizer;
+    std::shared_future<std::shared_ptr<T5UniGramTokenizer>> t5_tokenizer = shared_t5();
+
+    // The tokenizers never change: make them once, and keep them for the next picture. T5's is made on the side.
+    static std::shared_future<std::shared_ptr<T5UniGramTokenizer>> shared_t5() {
+        static const auto made = std::async(std::launch::async, [] { return std::make_shared<T5UniGramTokenizer>(); }).share();
+        return made;
+    }
+    static std::shared_ptr<Tokenizer> shared_qwen() {
+        static const std::shared_ptr<Tokenizer> made = std::make_shared<Qwen2Tokenizer>();
+        return made;
+    }
+
     std::shared_ptr<LLM::LLMRunner> llm;
 
     AnimaConditioner(ggml_backend_t backend,
@@ -1675,7 +1687,7 @@ struct AnimaConditioner : public Conditioner {
                                                           weight_manager);
         qwen_tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 151643);
         if (!qwen_tokenizer) {
-            qwen_tokenizer = std::make_shared<Qwen2Tokenizer>();
+            qwen_tokenizer = shared_qwen();
         }
     }
 
@@ -1765,13 +1777,13 @@ struct AnimaConditioner : public Conditioner {
             const std::string& curr_text = item.first;
             float curr_weight            = item.second;
             std::vector<int> curr_tokens;
-            if (!t5_tokenizer.encode(curr_text, curr_tokens)) {
+            if (!t5_tokenizer.get()->encode(curr_text, curr_tokens)) {
                 return {};
             }
             t5_tokens.insert(t5_tokens.end(), curr_tokens.begin(), curr_tokens.end());
             t5_weights.insert(t5_weights.end(), curr_tokens.size(), curr_weight);
         }
-        t5_tokenizer.pad_tokens(t5_tokens, &t5_weights, nullptr);
+        t5_tokenizer.get()->pad_tokens(t5_tokens, &t5_weights, nullptr);
 
         return {qwen_tokens, qwen_weights, t5_tokens, t5_weights};
     }

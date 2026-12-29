@@ -57,7 +57,7 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
         status_ = INVLIAD_JSON;
         return;
     }
-    nlohmann::json model = data["model"];
+    const nlohmann::json& model = data["model"];
     if (!model.contains("vocab")) {
         status_ = INVLIAD_JSON;
         return;
@@ -76,12 +76,8 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
             status_ = INVLIAD_JSON;
             return;
         }
-        std::string piece = item[0];
-        if (piece.empty()) {
-            piece = "<empty_token>";
-        }
-        float score = item[1];
-        piece_score_pairs.emplace_back(piece, score);
+        const auto& piece = item[0].get_ref<const std::string&>();
+        piece_score_pairs.emplace_back(piece.empty() ? "<empty_token>" : piece, item[1].get<float>());
     }
 }
 

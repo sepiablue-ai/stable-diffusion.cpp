@@ -31,8 +31,9 @@ differs, so its images differ very slightly from upstream's.
 | `SD_ANIMA_LOWMEM=0` | turn the low-memory sampling off |
 | `SD_ANIMA_RAM_MB=N` | memory for the weights while sampling (default: available memory − 300 MB) |
 | `SD_ANIMA_TRIM_TEXT=0` | keep the zero rows that pad the text (they are left out otherwise; the rounding differs very slightly) |
-| `SD_TAE_BAND_MB=N` | size of the largest buffer when the tiny video VAE decodes in bands on a CPU (default 64, 0: no bands; the image is the same) |
+| `SD_TAE_BAND_MB=N` | size of the largest buffer when the tiny video VAE decodes in bands on a CPU (default 64, or 256 with AVX-512, where the convolutions do not need that buffer; 0: no bands; the image is the same) |
 | `SD_FA_BF16=0` | turn off the AVX-512 BF16 flash-attention path (default on when the CPU supports AVX-512 BF16) |
+| `SD_FAST_BLOCK=0`, `SD_FAST_CONV=0`, `SD_FAST_MATMUL=0` | turn off the fast AVX-512 kernels for the transformer blocks, the convolutions and the matrix products (default on when the CPU supports them; the image is the same) |
 
 ## What was changed
 
@@ -49,7 +50,12 @@ differs, so its images differ very slightly from upstream's.
   `anima.hpp` save and reuse the reference K/V.
 - ggml: flash attention packs K/V once (`ops.cpp`, `simd-gemm.h`, `patches/ggml_attention.patch`), plus CPU optimizations
   in `patches/ggml_cpu_opt.patch` (sequential tiled `im2col`, AVX-512/AVX2 `quantize_row_q8_K`, AVX-512 BF16 flash attention,
-  and hoisted SoftMax reduction). ggml is a submodule, so apply both patches inside `ggml` in that order.
+  and hoisted SoftMax reduction). ggml is a submodule, so these patches of anima-cpu are not in this repository.
+- Fast engine, by [robustonian](https://github.com/robustonian): on CPUs with AVX-512, whole parts of the model (attention,
+  feed-forward, convolutions) are computed as one operation, with every rounding of the code they replace, so that no pixel
+  changes. `src/core/cpu/dit_block.cpp` and `conv_block.cpp` recognize them; the kernels are in `patches/fast_ggml.patch`.
+  Also a flat table for the tokenizers, PNG written on all threads, and shorter waits while loading.
+- To build, apply `ggml_attention.patch`, `ggml_cpu_opt.patch` and `fast_ggml.patch` of anima-cpu inside `ggml`, in that order.
 
 Checked against the SnapRef ComfyUI node (anima-base v1.0, same seed and settings): the images differ as little as
 upstream sd.cpp and ComfyUI differ without SnapRef (PSNR 35.1 dB vs 34.6 dB).

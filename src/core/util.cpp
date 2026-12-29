@@ -1,5 +1,6 @@
 #include "core/util.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <codecvt>
@@ -242,13 +243,52 @@ static MmapFlags get_mmap_flags() {
     return result;
 }
 
+#ifdef __linux__
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+
+static size_t available_memory() {
+    size_t kb = 0;
+    if (FILE* f = fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1)
+                break;
+        }
+        fclose(f);
+    }
+    return kb * 1024;
+}
+#endif
+
 class MmapWrapperImpl : public MmapWrapper {
 public:
     MmapWrapperImpl(void* data, size_t size, int fd)
-        : MmapWrapper(data, size), fd_(fd) {}
+        : MmapWrapper(data, size), fd_(fd) {
+#ifdef __linux__
+        // Where there is plenty of memory, have the pages of a large file ready before the first step asks for them:
+        // a thread maps them while the prompt is being read. Kernels before 5.14 refuse; then nothing changes.
+        constexpr size_t large = size_t(64) << 20, room = size_t(3) << 30;
+        roomy_ = size_ >= large && available_memory() > size_ + room;
+        if (roomy_) {
+            populate_ = std::thread([this] {
+                constexpr size_t piece = size_t(32) << 20;
+                for (size_t at = 0; at < size_ && !stop_; at += piece) {
+                    if (madvise(static_cast<char*>(data_) + at, std::min(piece, size_ - at), MADV_POPULATE_READ) != 0)
+                        break;
+                }
+            });
+        }
+#endif
+    }
 
     ~MmapWrapperImpl() override {
 #ifdef __linux__
+        stop_ = true;
+        if (populate_.joinable())
+            populate_.join();
+
         auto cfg_flags = get_mmap_flags();
 
         // Drop the kernel pagecache pages for this file. madvise(DONTNEED)
@@ -263,12 +303,26 @@ public:
             posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
         }
 #endif
+#ifdef __linux__
+        if (roomy_) {  // taking a large mapping apart takes a while: nobody has to wait for it
+            std::thread([data = data_, size = size_, fd = fd_] {
+                munmap(data, size);
+                close(fd);
+            }).detach();
+            return;
+        }
+#endif
         munmap(data_, size_);
         close(fd_);
     }
 
 private:
     int fd_;
+#ifdef __linux__
+    bool roomy_ = false;
+    std::atomic<bool> stop_{false};
+    std::thread populate_;
+#endif
 };
 
 std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bool writable) {

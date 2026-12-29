@@ -3,6 +3,8 @@
 
 #include "ggml-backend.h"
 
+// whether convolutions of a decoder run as one operation on this CPU, without the buffer im2col needs
+bool sd_ggml_has_conv_block();
 void sd_ggml_register_extensions(ggml_backend_t backend);
 void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
 

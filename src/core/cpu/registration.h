@@ -8,6 +8,8 @@ namespace sd_cpu {
     void register_extensions(ggml_backend_dev_t device);
     void register_rope(ggml_backend_dev_t device);
     void register_modulate(ggml_backend_dev_t device);
+    void register_dit_block(ggml_backend_dev_t device);
+    void register_conv_block(ggml_backend_dev_t device);
     void register_i8(ggml_backend_dev_t device);
     void register_w4(ggml_backend_dev_t device);
 }

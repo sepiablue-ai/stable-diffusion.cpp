@@ -14,6 +14,8 @@
 // the target tokens attend to [reference K/V ; their own K/V] and the adapter's "tgt" LoRA is on.
 // This file reads the adapter (anima_ref_kv/1 safetensors) and holds its LoRA matrices.
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -344,7 +347,7 @@ namespace Anima {
         bool loaded() const { return buffer_ != nullptr; }
 
         // type: GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 or GGML_TYPE_Q8_0.
-        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row) {
+        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row, int n_threads = 1) {
             release();
             static const std::vector<std::pair<std::string, SnapRefLora SnapRefBlockLora::*>> targets = {
                 {"self_attn.q_proj", &SnapRefBlockLora::self_q},
@@ -415,32 +418,46 @@ namespace Anima {
                 return false;
             }
             bytes = ggml_backend_buffer_get_size(buffer_);
-            std::vector<float> values;
-            std::vector<uint8_t> converted;
-            for (const auto& p : pending) {
-                if (!adapter.read_f32(p.name, values)) {
-                    release();
-                    return false;
+            std::atomic<size_t> next{0};
+            std::atomic<bool> ok{true};
+            const auto convert = [&] {
+                std::vector<float> values;
+                std::vector<uint8_t> converted;
+                for (size_t i; ok && (i = next++) < pending.size();) {
+                    const auto& p = pending[i];
+                    if (!adapter.read_f32(p.name, values)) {
+                        ok = false;
+                        return;
+                    }
+                    const int64_t ne0 = p.tensor->ne[0], ne1 = p.tensor->ne[1];
+                    converted.resize(ggml_nbytes(p.tensor));
+                    switch (p.tensor->type) {
+                        case GGML_TYPE_F32:
+                            memcpy(converted.data(), values.data(), converted.size());
+                            break;
+                        case GGML_TYPE_F16:
+                            ggml_fp32_to_fp16_row(values.data(), reinterpret_cast<ggml_fp16_t*>(converted.data()), ne0 * ne1);
+                            break;
+                        case GGML_TYPE_BF16:
+                            ggml_fp32_to_bf16_row(values.data(), reinterpret_cast<ggml_bf16_t*>(converted.data()), ne0 * ne1);
+                            break;
+                        default:
+                            ggml_quantize_chunk(p.tensor->type, values.data(), converted.data(), 0, ne1, ne0, nullptr);
+                            break;
+                    }
+                    ggml_backend_tensor_set(p.tensor, converted.data(), 0, converted.size());
                 }
-                const int64_t ne0 = p.tensor->ne[0], ne1 = p.tensor->ne[1];
-                converted.resize(ggml_nbytes(p.tensor));
-                switch (p.tensor->type) {
-                    case GGML_TYPE_F32:
-                        memcpy(converted.data(), values.data(), converted.size());
-                        break;
-                    case GGML_TYPE_F16:
-                        ggml_fp32_to_fp16_row(values.data(), reinterpret_cast<ggml_fp16_t*>(converted.data()), ne0 * ne1);
-                        break;
-                    case GGML_TYPE_BF16:
-                        ggml_fp32_to_bf16_row(values.data(), reinterpret_cast<ggml_bf16_t*>(converted.data()), ne0 * ne1);
-                        break;
-                    default:
-                        ggml_quantize_chunk(p.tensor->type, values.data(), converted.data(), 0, ne1, ne0, nullptr);
-                        break;
-                }
-                ggml_backend_tensor_set(p.tensor, converted.data(), 0, converted.size());
+            };
+            std::vector<std::thread> helpers;  // every one of them needs up to 7 MB
+            for (int i = 1; i < std::min(n_threads, 8); i++) helpers.emplace_back(convert);
+            convert();
+            for (auto& t : helpers) t.join();
+            if (!ok) {
+                release();
+                return false;
             }
             if (mode_embed) {
+                std::vector<float> values;
                 std::vector<int64_t> shape;
                 if (!adapter.read_f32("anima_ref_kv.mode_embed", values, &shape)) {
                     release();

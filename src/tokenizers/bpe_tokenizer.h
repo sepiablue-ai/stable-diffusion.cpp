@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "bpe_table.h"
 #include "core/regex.h"
 #include "tokenizer.h"
 
@@ -24,6 +25,7 @@ protected:
     std::map<std::u32string, int> encoder;
     std::map<int, std::u32string> decoder;
     std::map<std::pair<std::u32string, std::u32string>, int> bpe_ranks;
+    BPETable table;  // takes the place of encoder, decoder and bpe_ranks when it is filled
     int encoder_len     = 0;
     int bpe_len         = 0;
     bool byte_level_bpe = true;
@@ -35,6 +37,8 @@ protected:
     bool token_split(const std::string& text, std::vector<std::string>& tokens, std::string* error = nullptr) const;
     std::vector<std::u32string> bpe(const std::u32string& token) const;
     std::string decode_token(int token_id) const override;
+    int rank_of(const std::pair<std::u32string, std::u32string>& pair) const;  // -1: no such merge
+    int id_of(const std::u32string& token) const;                              // -1: no such token
 
 public:
     explicit BPETokenizer(const std::string& pattern);

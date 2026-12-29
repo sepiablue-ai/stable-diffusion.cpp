@@ -1,5 +1,6 @@
 #include "dgl/ops/image.h"
 #include "api/metadata.h"
+#include "core/png_writer.h"
 #include "core/file_access.h"
 #include "core/ggml_tensor_utils.h"
 #include "dgl/ops/media_encoding.h"
@@ -304,7 +305,7 @@ namespace sd::dgl::ops {
         const bool ok         = format == "jpeg"
                                     ? stbi_write_jpg_to_func(append, &bytes, image.width, image.height, image.channel, image.data, quality) &&
                                           sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters)
-                                    : stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) &&
+                                    : !(bytes = sd_encode_png(image.data, image.width, image.height, image.channel)).empty() &&
                                           sd::metadata::embed_png_metadata(bytes, metadata, parameters);
         if (!ok)
             throw std::runtime_error("cannot encode image or generation metadata");

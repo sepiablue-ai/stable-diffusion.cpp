@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include "core/ggml_extensions.h"
 #include "core/ggml_extend.h"
 #include "core/ggml_runner.h"
 #include "core/rng.hpp"
@@ -221,6 +222,13 @@ public:
         h = conv->forward(ctx, h);
         return h;
     }
+
+    int get_stride() const { return stride; }
+
+    // x: the channels of `stride` frames, joined
+    ggml_tensor* forward_joined(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        return std::dynamic_pointer_cast<UnaryBlock>(blocks["conv"])->forward(ctx, x);
+    }
 };
 
 class TGrow : public UnaryBlock {
@@ -407,6 +415,41 @@ public:
         blocks[std::to_string(index)] = std::shared_ptr<GGMLBlock>(new Conv2d(hidden, z_channels, {3, 3}, {1, 1}, {1, 1}));
     }
 
+    // A picture stands for t_downscale equal frames. As long as they stay equal, which is up to the first MemBlocks, one is
+    // computed. The MemBlocks work frame by frame, so that the zeros before the first one can be left out.
+    ggml_tensor* forward_picture(GGMLRunnerContext* ctx, ggml_tensor* z) {
+        if (patch_size > 1) {
+            z = patchify(ctx, z, patch_size, 1);
+        }
+        auto h = std::dynamic_pointer_cast<Conv2d>(blocks["0"])->forward(ctx, z);
+        std::vector<ggml_tensor*> frames(t_downscale, ggml_relu_inplace(ctx->ggml_ctx, h));
+        int index = 2;
+        for (int i = 0; i < num_layers; i++) {
+            auto pool = std::dynamic_pointer_cast<TPool>(blocks[std::to_string(index++)]);
+            auto conv = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
+            std::vector<ggml_tensor*> next;
+            for (size_t t = 0; t < frames.size(); t += pool->get_stride()) {
+                if (t > 0 && std::equal(frames.begin() + t, frames.begin() + t + pool->get_stride(), frames.begin() + t - pool->get_stride())) {
+                    next.push_back(next.back());
+                    continue;
+                }
+                std::vector<ggml_tensor*> joined(frames.begin() + t, frames.begin() + t + pool->get_stride());
+                next.push_back(conv->forward(ctx, pool->forward_joined(ctx, ggml_ext_vec_concat(ctx, joined, 2))));
+            }
+            frames = next;
+            for (int j = 0; j < num_blocks; j++) {
+                auto block = std::dynamic_pointer_cast<MemBlock>(blocks[std::to_string(index++)]);
+                for (size_t t = 0; t < frames.size(); t++) {
+                    auto x    = frames[t];
+                    auto past = t ? frames[t - 1] : ggml_ext_zeros(ctx, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+                    next[t]   = block->forward(ctx, x, past);
+                }
+                frames = next;
+            }
+        }
+        return std::dynamic_pointer_cast<Conv2d>(blocks[std::to_string(index)])->forward(ctx, ggml_ext_vec_concat(ctx, frames, 3));
+    }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* z) override {
         auto first_conv = std::dynamic_pointer_cast<Conv2d>(blocks["0"]);
 
@@ -444,7 +487,8 @@ struct TAEBands {
     static int64_t budget() {
         static const int64_t bytes = [] {
             const char* e = std::getenv("SD_TAE_BAND_MB");
-            return int64_t(e != nullptr ? std::max(0, std::atoi(e)) : 64) << 20;
+            // where convolutions run without that buffer (src/core/cpu/conv_block.cpp) higher bands take no more memory
+            return int64_t(e != nullptr ? std::max(0, std::atoi(e)) : sd_ggml_has_conv_block() ? 256 : 64) << 20;
         }();
         return bytes;
     }
@@ -477,8 +521,8 @@ struct TAEBands {
             const int64_t y0 = H * i / n, y1 = H * (i + 1) / n;
             const int64_t a = std::max<int64_t>(0, y0 - halo), b = std::min(H, y1 + halo);
             std::vector<ggml_tensor*> part;
-            for (auto* t : in) part.push_back(t ? ggml_ext_slice(ctx, t, 1, a, b) : nullptr);
-            outs.push_back(ggml_ext_slice(ctx, fn(fill(part)), 1, (y0 - a) * scale, (y1 - a) * scale));
+            for (auto* t : in) part.push_back(t ? ggml_ext_slice(ctx, t, 1, a, b, false) : nullptr);
+            outs.push_back(ggml_ext_slice(ctx, fn(fill(part)), 1, (y0 - a) * scale, (y1 - a) * scale, false));
         }
         return ggml_ext_vec_concat(ctx, outs, 1);
     }
@@ -794,14 +838,18 @@ public:
         auto encoder = std::dynamic_pointer_cast<TinyVideoEncoder>(blocks["encoder"]);
 
         int64_t num_frames = x->ne[3];
-        if (num_frames % encoder->t_downscale) {
-            // pad to multiple of encoder->t_downscale at the end
-            auto last_frame = ggml_view_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], (num_frames - 1) * x->nb[3]);
-            for (int i = 0; i < encoder->t_downscale - num_frames % encoder->t_downscale; i++) {
-                x = ggml_concat(ctx->ggml_ctx, x, last_frame, 3);
+        if (num_frames == 1 && sd_ggml_has_conv_block() && sd_backend_is_cpu(ctx->backend)) {
+            x = encoder->forward_picture(ctx, x);
+        } else {
+            if (num_frames % encoder->t_downscale) {
+                // pad to multiple of encoder->t_downscale at the end
+                auto last_frame = ggml_view_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], (num_frames - 1) * x->nb[3]);
+                for (int i = 0; i < encoder->t_downscale - num_frames % encoder->t_downscale; i++) {
+                    x = ggml_concat(ctx->ggml_ctx, x, last_frame, 3);
+                }
             }
+            x = encoder->forward(ctx, x);
         }
-        x = encoder->forward(ctx, x);
         if (sd_version_is_wan(version) || sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version)) {
             // (W, H, C, T) -> (W, H, T, C)
             x = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));

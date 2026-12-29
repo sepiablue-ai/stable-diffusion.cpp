@@ -93,6 +93,22 @@ static std::set<std::pair<std::u32string, std::u32string>> get_pairs(const std::
     return pairs;
 }
 
+int BPETokenizer::rank_of(const std::pair<std::u32string, std::u32string>& pair) const {
+    if (!table.empty()) {
+        return table.rank(pair.first, pair.second);
+    }
+    const auto it = bpe_ranks.find(pair);
+    return it == bpe_ranks.end() ? -1 : it->second;
+}
+
+int BPETokenizer::id_of(const std::u32string& token) const {
+    if (!table.empty()) {
+        return table.id(token);
+    }
+    const auto it = encoder.find(token);
+    return it == encoder.end() ? -1 : it->second;
+}
+
 std::vector<std::u32string> BPETokenizer::bpe(const std::u32string& token) const {
     std::vector<std::u32string> word;
 
@@ -108,23 +124,19 @@ std::vector<std::u32string> BPETokenizer::bpe(const std::u32string& token) const
     }
 
     while (true) {
-        auto min_pair_iter = std::min_element(pairs.begin(),
-                                              pairs.end(),
-                                              [&](const std::pair<std::u32string, std::u32string>& a,
-                                                  const std::pair<std::u32string, std::u32string>& b) {
-                                                  if (bpe_ranks.find(a) == bpe_ranks.end()) {
-                                                      return false;
-                                                  } else if (bpe_ranks.find(b) == bpe_ranks.end()) {
-                                                      return true;
-                                                  }
-                                                  return bpe_ranks.at(a) < bpe_ranks.at(b);
-                                              });
-
-        const std::pair<std::u32string, std::u32string>& bigram = *min_pair_iter;
-
-        if (bpe_ranks.find(bigram) == bpe_ranks.end()) {
+        const std::pair<std::u32string, std::u32string>* best = nullptr;
+        int best_rank                                         = -1;
+        for (const auto& pair : pairs) {
+            const int rank = rank_of(pair);
+            if (rank >= 0 && (!best || rank < best_rank)) {
+                best      = &pair;
+                best_rank = rank;
+            }
+        }
+        if (!best) {
             break;
         }
+        const std::pair<std::u32string, std::u32string>& bigram = *best;
 
         std::u32string first  = bigram.first;
         std::u32string second = bigram.second;
@@ -180,7 +192,7 @@ bool BPETokenizer::encode(const std::string& text, std::vector<int>& result, on_
                     continue;
                 }
             }
-            bpe_tokens.push_back(encoder[utf8_to_utf32(splited_text)]);
+            bpe_tokens.push_back(std::max(id_of(utf8_to_utf32(splited_text)), 0));
             token_strs.push_back(splited_text);
             continue;
         }
@@ -209,19 +221,16 @@ bool BPETokenizer::encode(const std::string& text, std::vector<int>& result, on_
             }
             auto bpe_strs = bpe(utf32_token);
             for (auto bpe_str : bpe_strs) {
-                int token_id;
-                auto iter = encoder.find(bpe_str);
-                if (iter != encoder.end()) {
-                    token_id = iter->second;
-                } else {
+                int token_id = id_of(bpe_str);
+                if (token_id < 0) {
                     if (byte_fallback) {
                         auto utf8_token_str = utf32_to_utf8(bpe_str);
                         for (int i = 0; i < utf8_token_str.length(); i++) {
                             unsigned char b = utf8_token_str[i];
                             char hex_buf[16];
                             snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", b);
-                            iter     = encoder.find(utf8_to_utf32(hex_buf));
-                            token_id = iter != encoder.end() ? iter->second : UNK_TOKEN_ID;
+                            token_id = id_of(utf8_to_utf32(hex_buf));
+                            if (token_id < 0) token_id = UNK_TOKEN_ID;
                             bpe_tokens.push_back(token_id);
                             token_strs.push_back(hex_buf);
                         }
@@ -248,5 +257,11 @@ bool BPETokenizer::encode(const std::string& text, std::vector<int>& result, on_
 }
 
 std::string BPETokenizer::decode_token(int token_id) const {
+    if (!table.empty()) {
+        if (token_id < 0 || token_id >= table.tokens()) {
+            throw std::out_of_range("token id");
+        }
+        return utf32_to_utf8(table.token(token_id));
+    }
     return utf32_to_utf8(decoder.at(token_id));
 }

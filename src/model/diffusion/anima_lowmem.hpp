@@ -76,6 +76,8 @@ namespace Anima {
     };
 
     struct LowMemState {
+        static constexpr size_t ROOMY = size_t(2) << 30;  // with this much to spare nothing is given back
+
         std::unordered_map<uint64_t, sd::Tensor<float>> contexts;
         std::unordered_map<uint64_t, sd::Tensor<float>> sinks;  // of the padding left out of a context
         std::map<float, sd::Tensor<float>> tables;
@@ -134,8 +136,9 @@ namespace Anima {
                 total += n;
                 largest = std::max(largest, n);
             }
-            LowMemStream::advise(once, MADV_PAGEOUT);
             size_t avail = available_mb();
+            // Only where memory is short: elsewhere the next image would have to read them from the disk again
+            if (avail < SIZE_MAX / 1048576 && avail * 1048576 < total + ROOMY) LowMemStream::advise(once, MADV_PAGEOUT);
             if (avail < SIZE_MAX / 1048576) avail -= std::min(avail, reserved_bytes / 1048576);  // read in every step as well
             stream.streamed.assign(num_layers, 0);
             stream.next.assign(num_layers, -1);
@@ -155,7 +158,7 @@ namespace Anima {
                 for (int i = 0; i < num_layers; i++) stream.tags.push_back({&stream, i});
                 stream.on = true;
             }
-            LOG_INFO("Anima low memory: %.0f MB computed once and released, %.0f MB for sampling, %d of %d blocks streamed",
+            LOG_INFO("Anima low memory: %.0f MB computed once, %.0f MB for sampling, %d of %d blocks streamed",
                      once_bytes / 1048576.0, total / 1048576.0, n_stream, num_layers);
 #endif
         }

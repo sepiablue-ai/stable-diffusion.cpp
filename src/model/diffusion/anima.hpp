@@ -1092,7 +1092,7 @@ namespace Anima {
             }
             auto& adapter = *snapref_adapter_;
             if (!snapref_tgt_.loaded() || snapref_tgt_type_ != tgt_type) {
-                if (!snapref_tgt_.load(adapter, "tgt", int(config.num_layers), tgt_type, -1)) {
+                if (!snapref_tgt_.load(adapter, "tgt", int(config.num_layers), tgt_type, -1, n_threads)) {
                     return {};
                 }
                 snapref_tgt_type_ = tgt_type;
@@ -1155,7 +1155,7 @@ namespace Anima {
                 const int64_t t0 = ggml_time_ms();
                 SnapRefStreamWeights ref_lora;
                 const int row = adapter.mode_row(sp.mode);
-                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row)) {
+                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row, n_threads)) {
                     return {};
                 }
                 LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(snapref_lora_type(sp.ref_lora_type)), ref_lora.bytes / 1048576.0);
