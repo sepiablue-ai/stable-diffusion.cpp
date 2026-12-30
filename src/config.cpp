@@ -58,7 +58,7 @@ namespace sd {
         disable_segmented_compute = false;
         batched_cfg               = true;
         eager_load                = false;
-        enable_mmap               = false;
+        enable_mmap               = true;
         flash_attn_mode           = nullptr;
         attn_type                 = nullptr;
         conv_direct_mode          = nullptr;
