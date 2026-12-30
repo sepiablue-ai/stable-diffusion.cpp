@@ -11,11 +11,16 @@ namespace LTXVUpsampler {
     struct LatentUpsamplerRunner;
 }
 
+namespace SteppeWanUpsampler {
+    struct SteppeLatentUpscalerRunner;
+}
+
 namespace sd::dgl::models {
     class LatentUpscaler final : public Model {
         ModelRuntime runtime_;
         std::shared_ptr<LTXVUpsampler::LatentUpsamplerRunner> ltx_;
         std::shared_ptr<H3VUpsampler::H3LatentUpscalerRunner> h3_;
+        std::shared_ptr<SteppeWanUpsampler::SteppeLatentUpscalerRunner> steppe_;
 
         bool refresh_weights() override { return runtime_.refresh_weights(); }
         bool attach_loras() override { return runtime_.attach_loras(); }

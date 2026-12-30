@@ -2,11 +2,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 
 #include "core/image_geometry.h"
 #include "model/vae/geometry.hpp"
 
 namespace sd::api {
+    // Steppe upscales the latent itself; every other upscaler model works on pixels.
+    static std::string latent_upscaler_kind(const std::string& path) {
+        std::ifstream file(path, std::ios::binary);
+        std::string header(size_t(1) << 16, '\0');
+        file.read(header.data(), std::streamsize(header.size()));
+        header.resize(size_t(std::max<std::streamsize>(file.gcount(), 0)));
+        const auto has = [&](const char* name) { return header.find(name) != std::string::npos; };
+        if (has("source_encoder.input_conv.weight") && has("conditioning.sigma_projection.0.weight"))
+            return "steppe";
+        return "";
+    }
+
     void prepare_hires_program(GenerationTemplate& request) {
         const auto& hires      = request.image.hires;
         const auto mode        = text(hires.upscaler);
@@ -19,10 +32,12 @@ namespace sd::api {
         const auto found = modes.find(mode);
         if (found == modes.end())
             throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "unknown hires upscaler '" + mode + "'");
-        const bool model   = mode == "model";
-        const bool pixels  = !request.video && (model || mode == "lanczos" || mode == "nearest");
-        const auto version = request.definition.version;
-        const bool ltx     = sd_version_is_ltxav(version);
+        const bool model        = mode == "model";
+        const auto latent_kind  = model && request.definition.version == VERSION_ANIMA ? latent_upscaler_kind(text(hires.model_path)) : std::string();
+        const bool latent_model = !latent_kind.empty();
+        const bool pixels       = !request.video && !latent_model && (model || mode == "lanczos" || mode == "nearest");
+        const auto version      = request.definition.version;
+        const bool ltx          = sd_version_is_ltxav(version);
         if (request.video && !ltx && version != VERSION_MINIMAX_H3)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "video hires supports LTX and MiniMax-H3; other workflows can be written in DGL");
         if (request.video && (mode == "lanczos" || mode == "nearest"))
@@ -62,19 +77,21 @@ namespace sd::api {
             request.values["hires_custom_sigmas"] = std::vector<float>(hires.custom_sigmas, hires.custom_sigmas + hires.custom_sigmas_count);
         if (model) {
             request.values["hires_model_path"] = text(hires.model_path);
-            auto options                       = loader_options(settings, request.video ? SDBackendModule::DIFFUSION : SDBackendModule::UPSCALER, request.definition);
-            if (!request.video) {
+            auto options                       = loader_options(settings, request.video || latent_model ? SDBackendModule::DIFFUSION : SDBackendModule::UPSCALER, request.definition);
+            if (!request.video && !latent_model) {
                 auto placement = nlohmann::json::object();
                 for (const auto* key : {"backend", "params_backend"})
                     if (options.contains(key))
                         placement[key] = options.at(key);
                 options              = std::move(placement);
                 options["tile_size"] = hires.upscale_tile_size;
-            } else
+            } else if (request.video)
                 options["family"] = ltx ? "ltxav" : "minimax_h3";
+            else
+                options.erase("family");
             request.fields["hires_model_options"] = arguments(options);
         }
-        request.flags.update({{"hires_model", model}, {"hires_pixels", pixels}, {"hires_ltx", ltx}, {"hires_pixel_model", request.fields.at("entry") == "image_pixel"}, {"hires_sefi", sd_version_is_sefi_image(version)}, {"hires_h3_image", sd_version_is_minimax_h3_image(version)}, {"hires_custom_sigmas", hires.custom_sigmas_count > 0}});
+        request.flags.update({{"hires_latent_model", latent_model}, {"hires_no_finish", latent_kind == "steppe" && hires.custom_sigmas_count == 0}, {"hires_model", model}, {"hires_pixels", pixels}, {"hires_ltx", ltx}, {"hires_pixel_model", request.fields.at("entry") == "image_pixel"}, {"hires_sefi", sd_version_is_sefi_image(version)}, {"hires_h3_image", sd_version_is_minimax_h3_image(version)}, {"hires_custom_sigmas", hires.custom_sigmas_count > 0}});
         request.fields["result_latent"]            = "hires_latent";
         request.fields["hires_sample_options"]     = request.fields.at("sample_core");
         request.fields["hires_schedule_predictor"] = request.fields.at("schedule_predictor");

@@ -157,6 +157,11 @@ namespace sd::dgl::models {
             case ModelComponent::IPAdapter:
                 break;
             case ModelComponent::LatentUpsampler: {
+                if (weights.count("source_encoder.input_conv.weight")) {
+                    family = VERSION_ANIMA;
+                    prefix = "steppe_wan.";
+                    break;
+                }
                 const auto looks_like_ltx = [&](const std::string& p) {
                     return weights.count(p + "initial_conv.weight") && weights.count(p + "initial_norm.weight");
                 };

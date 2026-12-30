@@ -4,6 +4,7 @@
 #include "dgl/models/component_sources.h"
 #include "model/upscaler/h3_latent_upscaler.hpp"
 #include "model/upscaler/ltx_latent_upscaler.hpp"
+#include "model/upscaler/steppe_latent_upscaler.hpp"
 
 namespace sd::dgl::models {
     LatentUpscaler::LatentUpscaler(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends)
@@ -32,6 +33,11 @@ namespace sd::dgl::models {
             return runtime_.register_runner_params(runtime_.component, ltx_);
         }
 
+        if (runtime_.version == VERSION_ANIMA && weights.count("steppe_wan.source_encoder.input_conv.weight")) {
+            steppe_ = std::make_shared<SteppeWanUpsampler::SteppeLatentUpscalerRunner>(backend, weights, "steppe_wan", model_weights);
+            return steppe_->model && runtime_.register_runner_params(runtime_.component, steppe_);
+        }
+
         h3_ = std::make_shared<H3VUpsampler::H3LatentUpscalerRunner>(backend, weights, "h3_latent_upscaler", model_weights);
         if (!h3_->model || h3_->config.in_channels != 24)
             return false;
@@ -40,6 +46,10 @@ namespace sd::dgl::models {
     }
 
     Tensor<float> LatentUpscaler::upscale(const Tensor<float>& latent, int64_t width, int64_t height) {
+        if (steppe_ && (latent.dim() < 3 || width != 2 * latent.shape()[0] || height != 2 * latent.shape()[1]))
+            throw std::runtime_error("Steppe upscales by exactly 2: set the hires size to twice the first size");
+        if (steppe_)
+            return steppe_->compute(n_threads, latent);
         const auto channels = ltx_ ? ltx_->config.in_channels : h3_->config.in_channels;
         const auto rank     = latent.dim();
         if (latent.empty() || (rank != 4 && rank != 5) ||

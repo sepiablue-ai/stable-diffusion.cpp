@@ -46,6 +46,9 @@
 {% endif %}
 {% endif %}
 {% endif %}
+{% elif flags.hires_latent_model %}
+    hires_latent_upscaler = load_latent_upscaler(hires_model_path{{hires_model_options}})
+    hires_image_base = upscale_latent(hires_latent_upscaler, hires_source, width = math::floor(hires_target_width / hires_vae_scale), height = math::floor(hires_target_height / hires_vae_scale))
 {% else %}
     hires_image_base = tensor::interpolate(hires_source, size = [math::floor(hires_target_width / hires_vae_scale), math::floor(hires_target_height / hires_vae_scale)], mode = hires_mode, antialias = hires_antialias)
 {% endif %}
@@ -98,6 +101,9 @@
 {% endif %}
     hires_guided = {{guidance_function}}(hires_pos, hires_neg, scale = cfg_scale{{hires_guidance_options}})
 {% endif %}
+{% if flags.hires_no_finish %}
+    hires_latent = hires_base
+{% else %}
 {% if flags.hires_custom_sigmas %}
     hires_sigmas = tensor::vector(hires_custom_sigmas, dtype = "f32")
 {% elif flags.hires_sefi %}
@@ -122,4 +128,5 @@
     hires_latent = sefi::sample(hires_start, hires_sigmas, semantic_sigmas = hires_semantic_sigmas, predict = {{hires_schedule_predictor}}, method = method, rng = hires_sampler_rng, eta = eta{{hires_sample_options}})
 {% else %}
     hires_latent = sample(hires_start, hires_sigmas, predict = {{hires_schedule_predictor}}, method = method, rng = hires_sampler_rng, eta = eta{{hires_sample_options}})
+{% endif %}
 {% endif %}
