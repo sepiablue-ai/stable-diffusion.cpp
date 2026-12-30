@@ -112,5 +112,10 @@ fn main({{inputs}}) {
 {% include "image_hires" %}
 {% endif %}
     image = vae_decode(vae, {{to_vae}}(vae, {{result_latent}}){{vae_run_options}})
+{% if flags.face_fix %}
+{% include "image_face" %}
+    return {image = image_faces, latent = {{result_latent}}}
+{% else %}
     return {image = image, latent = {{result_latent}}}
+{% endif %}
 }

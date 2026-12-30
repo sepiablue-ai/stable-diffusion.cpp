@@ -1,0 +1,5 @@
+    face_detector = load_detector(face_detector_path)
+    face_found = detections::detect(face_detector, image, input_size = 384, confidence = 0.7, nms = 0.3)
+    face_boxes = detections::filter(image, face_found, max_area_ratio = face_max_area_ratio, top_k = 4)
+    face_count = tensor::shape(face_boxes.scores)[0]
+    image_faces = fold(tensor::to_list(tensor::arange(0, face_count)), image, process = face_redraw, xyxy = face_boxes.xyxy, vae = vae, predict = guided, width = face_target_width, height = face_target_height, seed = seed, rng_type = rng_type, method = method)

@@ -173,6 +173,9 @@ namespace sd {
         const char* snapref_lora_type{};  // q8_0 (default), f16, bf16 or f32
         float snapref_strength{};         // 1 = as trained
         float snapref_megapixels{};       // reference pictures are shrunk to this size (never enlarged)
+        bool fast{};                      // fast mode: half-res 4-step + Steppe 2x + optional LFFD face fix
+        int fast_min_pixels = 980000;     // minimum aligned output pixels for fast mode
+        bool face_fix       = true;       // auto-redraw small faces in fast mode
 
         ImageConfig();
     };

@@ -233,6 +233,9 @@ struct SDGenerationParams {
     std::optional<std::string> snapref_lora_type;
     std::optional<float> snapref_strength;
     std::optional<float> snapref_megapixels;
+    std::optional<bool> fast;
+    std::optional<int> fast_min_pixels;
+    std::optional<bool> face_fix;
     bool embed_image_metadata = true;
 
     std::string init_image_path;

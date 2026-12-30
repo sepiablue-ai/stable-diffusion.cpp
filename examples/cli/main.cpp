@@ -478,7 +478,7 @@ bool save_results(const SDCliParams& cli_params,
                                  ? results.generation_info(idx)
                                  : "";
         const bool ok      = write_image_to_file(path.u8string(), img.data, img.width, img.height, img.channel, params, cli_params.compression_quality);
-        LOG_INFO("save result image %d to '%s' (%s)", idx, path.u8string().c_str(), ok ? "success" : "failure");
+        LOG_INFO("save result image %d to '%s' (%dx%d, %s)", idx, path.u8string().c_str(), img.width, img.height, ok ? "success" : "failure");
         return ok;
     };
 

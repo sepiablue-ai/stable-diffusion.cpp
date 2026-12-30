@@ -1,4 +1,5 @@
 #include "api/generation_program.h"
+#include "api/generation_fast.h"
 
 #include <algorithm>
 #include <cmath>
@@ -211,7 +212,7 @@ namespace sd::api {
                  {"vae_options", arguments(vae_options)}}};
     }
 
-    static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
+    static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video, const FastModeResult* fast = nullptr) {
         auto& model            = context.model;
         const auto& definition = model.definition(context);
         const auto& settings   = model.config.context;
@@ -329,6 +330,14 @@ namespace sd::api {
         if (sampler_type != settings.rng_type)
             values["sampler_rng_type"] = sd_rng_type_name(sampler_type);
         prepare_hires_program(request);
+        request.flags["face_fix"] = false;
+        if (fast && !fast->face_detector_path.empty()) {
+            request.flags["face_fix"]   = true;
+            values["face_detector_path"]  = fast->face_detector_path;
+            values["face_max_area_ratio"] = fast->face_max_area_ratio;
+            values["face_target_width"]   = fast->face_target_width;
+            values["face_target_height"]  = fast->face_target_height;
+        }
         fields["variables"] = variables(values);
         fields["inputs"]    = input_names(program);
         program.source      = request.render(fields.at("entry"));
@@ -336,7 +345,12 @@ namespace sd::api {
     }
 
     GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed) {
-        return generation_program(context, image, explicit_options, seed, nullptr);
+        if (!image.fast) {
+            return generation_program(context, image, explicit_options, seed, nullptr, nullptr);
+        }
+        const auto& definition = context.model.definition(context);
+        auto resolved          = resolve_fast_mode(context, definition, image);
+        return generation_program(context, resolved.image, explicit_options, seed, nullptr, &resolved);
     }
 
     GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed) {

@@ -1222,6 +1222,10 @@ ArgOptions SDGenerationParams::get_options() {
          "batch count",
          &batch_count},
         {"",
+         "--fast-min-pixels",
+         "minimum output pixels for --fast mode (default: 980000)",
+         &fast_min_pixels},
+        {"",
          "--qwen-image-layers",
          "number of Qwen Image Layered layers; latent/output count is layers + 1 (default: 3)",
          &qwen_image_layers},
@@ -1323,6 +1327,14 @@ ArgOptions SDGenerationParams::get_options() {
          "--circular",
          "enable circular padding on both axes for tileable output",
          true, &circular},
+        {"",
+         "--fast",
+         "fast mode: half-resolution 4-step + Steppe 2x + small-face redraw (-W/-H is target size)",
+         true, &fast},
+        {"",
+         "--no-face-fix",
+         "disable automatic small-face redraw in --fast mode",
+         false, &face_fix},
         {"",
          "--circularx",
          "enable circular padding on x-axis (width) only",
@@ -2203,6 +2215,9 @@ bool SDGenerationParams::from_json_str(
     load_if_exists("width", width);
     load_if_exists("height", height);
     load_if_exists("batch_count", batch_count);
+    load_if_exists("fast", fast);
+    load_if_exists("fast_min_pixels", fast_min_pixels);
+    load_if_exists("face_fix", face_fix);
     load_if_exists("qwen_image_layers", qwen_image_layers);
     load_if_exists("video_frames", video_frames);
     load_if_exists("fps", fps);
@@ -2715,6 +2730,9 @@ SDOptPtr SDGenerationParams::to_image_opt() {
     opt.set_string("snapref_lora_type", snapref_lora_type);
     opt.set_float("snapref_strength", snapref_strength);
     opt.set_float("snapref_megapixels", snapref_megapixels);
+    opt.set_bool("fast", fast);
+    opt.set_int("fast_min_pixels", fast_min_pixels);
+    opt.set_bool("face_fix", face_fix);
     opt.set_image("ip_adapter_image", ip_adapter_image.get());
     opt.set_float("ip_adapter_strength", ip_adapter_strength);
     if (hires_enabled.value_or(false))

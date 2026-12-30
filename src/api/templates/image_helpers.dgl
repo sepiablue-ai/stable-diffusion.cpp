@@ -53,3 +53,43 @@ fn h3_image_reference_noise(latent, seed) {
     return tensor::lerp(latent, noise, 0.001)
 }
 {% endif %}
+{% if flags.face_fix %}
+fn face_larger(a, b) {
+    return 0 - math::min(0 - a, 0 - b)
+}
+
+fn face_keep_inside(value, last) {
+    return face_larger(0, math::min(value, last))
+}
+
+fn face_crop_box(xyxy, width, height) {
+    b = tensor::to_list(xyxy, element = "number")
+    w = math::floor((b[2] - b[0]) * 2)
+    h = math::floor((b[3] - b[1]) * 2)
+    side = math::min(face_larger(w, h), math::min(width, height))
+    x = face_keep_inside(math::floor((b[0] + b[2]) / 2 - side / 2), width - side)
+    y = face_keep_inside(math::floor((b[1] + b[3]) / 2 - side * 0.6), height - side)
+    return [x, y, side]
+}
+
+fn face_redraw(canvas, index, xyxy, vae, predict, width, height, seed, rng_type, method) {
+    box = face_crop_box(xyxy[:, index], width, height)
+    side = box[2]
+    part = tensor::crop(canvas, axes = [1, 2], start = [box[0], box[1]], size = [side, side])
+    source = tensor::interpolate(part, size = [384, 384], axes = [1, 2], mode = "bicubic")
+    base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = make_rng(rng_type, seed = seed){{vae_run_options}}))
+    sigmas = tensor::vector([0.5, 0.0], dtype = "f32")
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
+    drawn = vae_decode(vae, {{to_vae}}(vae, latent){{vae_run_options}})
+    fresh = tensor::interpolate(drawn, size = [side, side], axes = [1, 2], mode = "bicubic", antialias = true)
+    edge = math::floor(side * 0.11)
+    inner = tensor::full([1, side - 2 * edge, side - 2 * edge], 1.0)
+    mask = tensor::gaussian_blur(tensor::pad(inner, [0, 0, edge, edge, edge, edge]), sigma = side * 0.04, radius = math::ceil(side * 0.1), axes = [1, 2])
+    mixed = tensor::lerp(part, fresh, mask)
+    rows = tensor::crop(canvas, axes = [2], start = [box[1]], size = [side])
+    band = tensor::replace_slice(rows, mixed, axis = 1, start = box[0])
+    return tensor::replace_slice(canvas, band, axis = 2, start = box[1])
+}
+{% endif %}

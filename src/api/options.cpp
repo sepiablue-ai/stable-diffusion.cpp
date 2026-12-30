@@ -377,6 +377,9 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
     img.string("snapref_lora_type", &sd::ImageConfig::snapref_lora_type);
     img.number("snapref_strength", &sd::ImageConfig::snapref_strength, 0, 2);
     img.number("snapref_megapixels", &sd::ImageConfig::snapref_megapixels, 0.01, 4);
+    img.boolean("fast", &sd::ImageConfig::fast);
+    img.integer("fast_min_pixels", &sd::ImageConfig::fast_min_pixels, 0, INT32_MAX);
+    img.boolean("face_fix", &sd::ImageConfig::face_fix);
 
     vid.frames("control_frames", &sd::VideoConfig::control_frames, &sd::VideoConfig::control_frames_size);
     vid.image("end_image", &sd::VideoConfig::end_image);
