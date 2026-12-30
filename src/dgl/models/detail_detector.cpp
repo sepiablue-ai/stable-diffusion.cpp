@@ -9,6 +9,7 @@
 #include "core/image_geometry.h"
 #include "core/util.h"
 #include "json.hpp"
+#include "model/detector/lffd.h"
 #include "model/detector/yolov8.h"
 #include "model_loader.h"
 #include "model_manager.h"
@@ -223,6 +224,77 @@ namespace sd::dgl::models {
         return selected;
     }
 
+    // Best box first; a box that overlaps a kept one or lies mostly inside it is dropped.
+    static std::vector<DetailDetection> select_faces(std::vector<DetailDetection> candidates, const DetectionOptions& params) {
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.confidence > b.confidence; });
+        std::vector<DetailDetection> selected;
+        for (const auto& c : candidates) {
+            const float area = (c.x2 - c.x1) * (c.y2 - c.y1);
+            bool keep        = area > 0.f && static_cast<int>(selected.size()) < params.max_detections;
+            for (const auto& k : selected) {
+                const float shared  = std::max(0.f, std::min(c.x2, k.x2) - std::max(c.x1, k.x1)) * std::max(0.f, std::min(c.y2, k.y2) - std::max(c.y1, k.y1));
+                const float smaller = std::min(area, (k.x2 - k.x1) * (k.y2 - k.y1));
+                keep                = keep && box_iou(c, k) <= params.nms_threshold && shared <= 0.7f * smaller;
+            }
+            if (keep)
+                selected.push_back(c);
+        }
+        return selected;
+    }
+
+    // One pass over the picture, its longer side scaled to at most input_size.
+    static std::vector<DetailDetection> lffd_faces(LFFDRunner& runner, int n_threads, const sd::Image& image, const DetectionOptions& params) {
+        const float scale = std::min(1.f, static_cast<float>(params.input_size) / std::max(image.width, image.height));
+        const int width   = std::max(128, static_cast<int>(std::round(image.width * scale)));
+        const int height  = std::max(128, static_cast<int>(std::round(image.height * scale)));
+        const float sx = static_cast<float>(width) / image.width, sy = static_cast<float>(height) / image.height;
+        sd::Tensor<float> input({width, height, 3, 1});
+        for (int y = 0; y < height; ++y) {  // mean over the covered pixels
+            const int y0 = static_cast<int>(y / sy), y1 = std::max(y0 + 1, static_cast<int>((y + 1) / sy));
+            for (int x = 0; x < width; ++x) {
+                const int x0 = static_cast<int>(x / sx), x1 = std::max(x0 + 1, static_cast<int>((x + 1) / sx));
+                for (int c = 0; c < 3; ++c) {
+                    float sum = 0.f;
+                    for (int v = y0; v < y1; ++v)
+                        for (int u = x0; u < x1; ++u)
+                            sum += image_channel(image, u, v, c);
+                    input.index(x, y, c, 0) = sum / ((y1 - y0) * (x1 - x0));
+                }
+            }
+        }
+        sd::Tensor<float> raw = runner.compute(n_threads, input);
+        runner.runner_end();
+        if (raw.empty() || raw.dim() < 2 || raw.shape()[1] != 6)
+            throw std::runtime_error("LFFD detector inference failed");
+        const int64_t anchors = raw.shape()[0];
+        const float* v        = raw.data();
+        std::vector<DetailDetection> found;
+        int grid_w = (width - 3) / 2 + 1, grid_h = (height - 3) / 2 + 1;
+        int64_t i = 0;
+        for (int stride = 4; stride <= 64; stride *= 2) {
+            grid_w = (grid_w - 3) / 2 + 1;
+            grid_h = (grid_h - 3) / 2 + 1;
+            if (i + int64_t(grid_w) * grid_h > anchors)
+                throw std::runtime_error("unexpected LFFD output size");
+            for (int gy = 0; gy < grid_h; ++gy) {
+                for (int gx = 0; gx < grid_w; ++gx, ++i) {
+                    const float confidence = logistic(v[i] - v[i + anchors]);
+                    if (confidence < params.confidence)
+                        continue;
+                    const float cx = stride - 1.f + stride * gx, cy = stride - 1.f + stride * gy, reach = stride * 2.5f;
+                    DetailDetection d;
+                    d.x1         = std::clamp((cx - v[i + 2 * anchors] * reach) / sx, 0.f, static_cast<float>(image.width));
+                    d.y1         = std::clamp((cy - v[i + 3 * anchors] * reach) / sy, 0.f, static_cast<float>(image.height));
+                    d.x2         = std::clamp((cx - v[i + 4 * anchors] * reach) / sx, 0.f, static_cast<float>(image.width));
+                    d.y2         = std::clamp((cy - v[i + 5 * anchors] * reach) / sy, 0.f, static_cast<float>(image.height));
+                    d.confidence = confidence;
+                    found.push_back(d);
+                }
+            }
+        }
+        return select_faces(std::move(found), params);
+    }
+
     static std::vector<std::string> parse_class_names(const std::string& value, int class_count) {
         std::vector<std::string> names(static_cast<size_t>(class_count));
         try {
@@ -263,6 +335,8 @@ namespace sd::dgl::models {
             detector->runner_end();
             set_weight_adapter(nullptr);
         }
+        if (lffd)
+            lffd->runner_end();
         release_weights();
     }
 
@@ -297,7 +371,15 @@ namespace sd::dgl::models {
         if (!model_weights->set_loader(std::move(loader)))
             return false;
         const auto& catalog = model_weights->loader();
-        detector            = std::make_shared<YOLOv8Runner>(backend, catalog.get_tensor_storage_map(), model_weights);
+        const auto& storage = catalog.get_tensor_storage_map();
+        std::map<std::string, ggml_tensor*> tensors;
+        if (LFFDRunner::detect(storage)) {
+            lffd        = std::make_shared<LFFDRunner>(backend, storage, model_weights);
+            class_names = {"face"};
+            lffd->get_param_tensors(tensors);
+            return register_tensors(std::move(tensors), backend, params_backend);
+        }
+        detector            = std::make_shared<YOLOv8Runner>(backend, storage, model_weights);
         if (!detector || !detector->model || !detector->config.valid) {
             LOG_ERROR("unsupported YOLOv8 detection weights: '%s'", params_.path.c_str());
             return false;
@@ -310,8 +392,11 @@ namespace sd::dgl::models {
             class_names = parse_class_names(names_item->second, detector->config.num_classes);
         }
 
-        std::map<std::string, ggml_tensor*> tensors;
         detector->get_param_tensors(tensors);
+        return register_tensors(std::move(tensors), backend, params_backend);
+    }
+
+    bool DetailDetector::register_tensors(std::map<std::string, ggml_tensor*> tensors, ggml_backend_t backend, ggml_backend_t params_backend) {
         if (!model_weights->register_param_tensors(ModelComponent::Detector,
                                                    std::move(tensors),
                                                    backend_manager.params_backend_is_disk(SDBackendModule::DETECTOR)
@@ -320,7 +405,7 @@ namespace sd::dgl::models {
                                                    backend,
                                                    params_backend) ||
             !model_weights->validate_registered_tensors()) {
-            LOG_ERROR("failed to register YOLOv8 detector tensors");
+            LOG_ERROR("failed to register detector tensors");
             return false;
         }
         return load_weights_eagerly();
@@ -333,7 +418,8 @@ namespace sd::dgl::models {
     }
 
     void DetailDetector::set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) {
-        detector->set_weight_adapter(adapter);
+        if (detector)
+            detector->set_weight_adapter(adapter);
     }
 
     std::vector<DetailDetection> DetailDetector::predict(sd::Image image,
@@ -346,6 +432,12 @@ namespace sd::dgl::models {
             LOG_VERBOSE("detector: aligning input_size from %d to %d", options.input_size, params.input_size);
         Model::ExecutionScope scope(*this);
         scope.require_ready();
+        if (lffd) {
+            auto faces = lffd_faces(*lffd, n_threads, image, params);
+            for (const auto& f : faces)
+                LOG_INFO("face: confidence=%.3f, bbox=[%.0f, %.0f, %.0f, %.0f]", f.confidence, f.x1, f.y1, f.x2, f.y2);
+            return faces;
+        }
         LetterboxInput input  = make_letterbox_input(image, params.input_size);
         sd::Tensor<float> raw = detector->compute(n_threads, input.tensor);
         detector->runner_end();

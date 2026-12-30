@@ -1,6 +1,7 @@
 #ifndef __SD_DGL_MODELS_DETAIL_DETECTOR_H__
 #define __SD_DGL_MODELS_DETAIL_DETECTOR_H__
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,6 +12,7 @@
 #include "stable-diffusion.h"
 
 struct YOLOv8Runner;
+struct LFFDRunner;
 
 namespace sd::dgl::models {
 
@@ -40,6 +42,7 @@ namespace sd::dgl::models {
     struct DetailDetector final : public Model {
         SDBackendManager backend_manager;
         std::shared_ptr<YOLOv8Runner> detector;
+        std::shared_ptr<LFFDRunner> lffd;  // instead of detector when the file holds an LFFD face detector
         std::vector<std::string> class_names;
 
         DetailDetector(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends);
@@ -52,6 +55,7 @@ namespace sd::dgl::models {
     private:
         DetailDetectorParams params_;
         bool build(ModelLoader loader);
+        bool register_tensors(std::map<std::string, ggml_tensor*> tensors, ggml_backend_t backend, ggml_backend_t params_backend);
         bool build_variant(const Model& base, ModelLoader loader) override;
         bool attach_loras() override;
         void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override;
