@@ -273,6 +273,8 @@ SD_API const sd_video_t* sd_result_get_video(const sd_result_t* result);
 // Returns the exact UTF-8 DGL program used for inference. Image programs are per image;
 // video programs are shared by all frame indices. Host inputs must be supplied again to replay.
 SD_API const char* sd_result_get_generation_info(const sd_result_t* result, size_t index);
+// Returns why --fast fell back to normal mode, or an empty string when it did not.
+SD_API const char* sd_result_get_fast_unused_reason(const sd_result_t* result);
 SD_API const sd_audio_t* sd_result_get_audio(const sd_result_t* result);
 SD_API int sd_result_get_fps(const sd_result_t* result);
 

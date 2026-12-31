@@ -22,6 +22,7 @@ struct sd_result {
     sd_result_kind_t kind = SD_RESULT_INVALID;
     std::vector<sd::api::TensorRef> images;
     std::vector<std::string> generation_infos;
+    std::string fast_unused_reason;
     sd::api::TensorRef audio_tensor;
     sd_audio_t audio{};
     int fps = 0;

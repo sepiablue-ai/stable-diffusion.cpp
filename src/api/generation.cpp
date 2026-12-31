@@ -246,6 +246,7 @@ namespace sd::api {
             auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
             auto value   = request.execute_program(program);
             append_program_image(*result, value, program.source);
+            result->fast_unused_reason = program.fast_unused_reason;
         }
         if (result->images.empty())
             throw dgl::Error(SD_STATUS_CANCELLED, "generation cancelled before the next image");

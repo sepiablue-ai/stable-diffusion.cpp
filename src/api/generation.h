@@ -50,6 +50,7 @@ namespace sd::api {
     struct GenerationProgram {
         std::string source;
         dgl::Values inputs;
+        std::string fast_unused_reason;  // set when --fast was requested but the image is drawn in normal mode
     };
 
     class GenerationRun {

@@ -350,7 +350,9 @@ namespace sd::api {
         }
         const auto& definition = context.model.definition(context);
         auto resolved          = resolve_fast_mode(context, definition, image);
-        return generation_program(context, resolved.image, explicit_options, seed, nullptr, &resolved);
+        auto program           = generation_program(context, resolved.image, explicit_options, seed, nullptr, &resolved);
+        program.fast_unused_reason = resolved.unused_reason;
+        return program;
     }
 
     GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed) {

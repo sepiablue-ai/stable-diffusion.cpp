@@ -430,7 +430,8 @@ bool save_results(const SDCliParams& cli_params,
                   SDImageVec& results,
                   int num_results,
                   const SDAudio* generated_audio,
-                  const std::string& video_info) {
+                  const std::string& video_info,
+                  const std::string& fast_unused_reason) {
     if (results.empty() || num_results <= 0) {
         return false;
     }
@@ -469,6 +470,10 @@ bool save_results(const SDCliParams& cli_params,
         output_begin_idx = 0;
     }
 
+    const char* mode_label = "";
+    if (cli_params.mode == IMG_GEN)
+        mode_label = gen_params.fast.value_or(false) && fast_unused_reason.empty() ? " fast" : " normal";
+
     auto write_image = [&](const fs::path& path, int idx) {
         const SDImage& img = results[idx];
         if (!img.data)
@@ -478,8 +483,13 @@ bool save_results(const SDCliParams& cli_params,
                                  ? results.generation_info(idx)
                                  : "";
         const bool ok      = write_image_to_file(path.u8string(), img.data, img.width, img.height, img.channel, params, cli_params.compression_quality);
-        LOG_INFO("save result image %d to '%s' (%dx%d, %s)", idx, path.u8string().c_str(), img.width, img.height, ok ? "success" : "failure");
+        LOG_INFO("save result image %d to '%s' (%s) %dx%d%s", idx, path.u8string().c_str(), ok ? "success" : "failure", img.width, img.height, mode_label);
         return ok;
+    };
+
+    auto warn_fast_unused = [&]() {
+        if (!fast_unused_reason.empty())
+            LOG_WARN("--fast was not used: %s", fast_unused_reason.c_str());
     };
 
     auto write_audio_sidecar = [&](const fs::path& wav_path) {
@@ -511,6 +521,7 @@ bool save_results(const SDCliParams& cli_params,
                 sucessful_reults++;
             }
         }
+        warn_fast_unused();
         LOG_INFO("%d/%d images saved", sucessful_reults, num_results);
         return sucessful_reults != 0;
     }
@@ -554,6 +565,7 @@ bool save_results(const SDCliParams& cli_params,
             sucessful_reults++;
         }
     }
+    warn_fast_unused();
     LOG_INFO("%d/%d images saved", sucessful_reults, num_results);
     if (generated_audio != nullptr) {
         write_audio_sidecar(get_video_audio_sidecar_path(cli_params));
@@ -758,6 +770,7 @@ int main(int argc, const char* argv[]) {
 
     SDImageVec results;
     int num_results          = 0;
+    std::string fast_unused_reason;
     SDAudio* generated_audio = nullptr;
     std::string video_info;
 
@@ -796,6 +809,8 @@ int main(int argc, const char* argv[]) {
         if (cli_params.mode == IMG_GEN) {
             sd_result_t* generated = nullptr;
             generate_sd_image(sd_ctx.get(), gen_params.to_image_opt(), &generated);
+            if (generated)
+                fast_unused_reason = sd_result_get_fast_unused_reason(generated);
             results.adopt(generated);
             num_results = results.count();
         } else if (cli_params.mode == VID_GEN) {
@@ -874,7 +889,7 @@ int main(int argc, const char* argv[]) {
     if (!video_info.empty() && results.count() > 0)
         video_info = results.generation_info(0);
     log_callback.flush();
-    if (!save_results(cli_params, ctx_params, gen_params, results, num_results, generated_audio, video_info)) {
+    if (!save_results(cli_params, ctx_params, gen_params, results, num_results, generated_audio, video_info, fast_unused_reason)) {
         free_sd_audio(generated_audio);
         return 1;
     }

@@ -10,6 +10,7 @@ namespace sd::api {
     struct FastModeResult {
         ImageConfig image;
         std::string steppe_model_path;
+        std::string unused_reason;  // why normal mode is used instead, empty in fast mode
         std::vector<float> fallback_sigmas;
         std::string face_detector_path;
         double face_max_area_ratio = 0.0;

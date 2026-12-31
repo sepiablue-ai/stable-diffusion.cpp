@@ -54,6 +54,12 @@ const char* sd_result_get_generation_info(const sd_result_t* result, size_t inde
     return result->generation_infos[result->kind == SD_RESULT_VIDEO ? 0 : index].c_str();
 }
 
+const char* sd_result_get_fast_unused_reason(const sd_result_t* result) {
+    if (!sd_result_get_kind(result))
+        return nullptr;
+    return result->fast_unused_reason.c_str();
+}
+
 const sd_audio_t* sd_result_get_audio(const sd_result_t* result) {
     if (!sd_result_get_kind(result))
         return nullptr;
