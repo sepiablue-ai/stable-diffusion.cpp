@@ -224,13 +224,13 @@ namespace sd::dgl::models {
         return selected;
     }
 
-    // Best box first; a box that overlaps a kept one or lies mostly inside it is dropped.
+    // Best box first; a box that overlaps a kept one or lies mostly inside it is dropped, as is an inverted or tiny one.
     static std::vector<DetailDetection> select_faces(std::vector<DetailDetection> candidates, const DetectionOptions& params) {
         std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.confidence > b.confidence; });
         std::vector<DetailDetection> selected;
         for (const auto& c : candidates) {
             const float area = (c.x2 - c.x1) * (c.y2 - c.y1);
-            bool keep        = area > 0.f && static_cast<int>(selected.size()) < params.max_detections;
+            bool keep        = c.x2 - c.x1 >= 4.f && c.y2 - c.y1 >= 4.f && static_cast<int>(selected.size()) < params.max_detections;
             for (const auto& k : selected) {
                 const float shared  = std::max(0.f, std::min(c.x2, k.x2) - std::max(c.x1, k.x1)) * std::max(0.f, std::min(c.y2, k.y2) - std::max(c.y1, k.y1));
                 const float smaller = std::min(area, (k.x2 - k.x1) * (k.y2 - k.y1));

@@ -61,11 +61,13 @@ namespace sd::api {
             return {};
         }
 
-        void apply_normal_fallback(FastModeResult& res, const ImageConfig& raw_image, const char* reason) {
+        void apply_normal_fallback(FastModeResult& res, const ImageConfig& raw_image, const char* reason, bool anima = true) {
             LOG_INFO("--fast: falling back to normal mode (%s)", reason);
             res.unused_reason = reason;
             res.image         = raw_image;
             res.image.fast    = false;
+            if (!anima)  // the two stages below are made for Anima
+                return;
             const bool has_init_or_mask = raw_image.init_image.data != nullptr || raw_image.mask_image.data != nullptr;
             const int64_t px            = static_cast<int64_t>(raw_image.width) * static_cast<int64_t>(raw_image.height);
             if (!has_init_or_mask && px >= 500000) {
@@ -117,7 +119,7 @@ namespace sd::api {
 
         // 4. Fallback checks
         if (definition.version != VERSION_ANIMA) {
-            apply_normal_fallback(res, raw_image, "model is not Anima");
+            apply_normal_fallback(res, raw_image, "model is not Anima", false);
             return res;
         }
         if (raw_image.init_image.data != nullptr || raw_image.mask_image.data != nullptr) {

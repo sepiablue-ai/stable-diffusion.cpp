@@ -56,7 +56,7 @@ const char* sd_result_get_generation_info(const sd_result_t* result, size_t inde
 
 const char* sd_result_get_fast_unused_reason(const sd_result_t* result) {
     if (!sd_result_get_kind(result))
-        return nullptr;
+        return "";
     return result->fast_unused_reason.c_str();
 }
 
