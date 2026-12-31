@@ -1329,7 +1329,7 @@ ArgOptions SDGenerationParams::get_options() {
          true, &circular},
         {"",
          "--fast",
-         "fast mode: half-resolution 4-step + Steppe 2x + small-face redraw (-W/-H is target size)",
+         "fast mode: half-resolution sampling + Steppe 2x + small-face redraw (-W/-H is target size)",
          true, &fast},
         {"",
          "--no-face-fix",

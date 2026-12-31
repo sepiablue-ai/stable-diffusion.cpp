@@ -123,7 +123,7 @@ namespace sd::api {
             apply_normal_fallback(res, raw_image, "init image or mask is set");
             return res;
         }
-        const int min_px = raw_image.fast_min_pixels > 0 ? raw_image.fast_min_pixels : 980000;
+        const int min_px = raw_image.fast_min_pixels >= 0 ? raw_image.fast_min_pixels : 980000;
         if (pixels < min_px) {
             apply_normal_fallback(res, raw_image,
                                   ("size " + std::to_string(aligned_w) + "x" + std::to_string(aligned_h) +

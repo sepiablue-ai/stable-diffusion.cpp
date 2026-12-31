@@ -733,6 +733,32 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
     for (const auto& entry : config.embedding_map)
         policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(fs::u8path(entry.second)))));
     add_startup_model_sources(policy, config);
+    {
+        auto allow_optional_file = [&](const fs::path& candidate) {
+            std::error_code ec;
+            if (!candidate.empty() && fs::is_regular_file(candidate, ec) && !ec) {
+                policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(candidate), ec)));
+            }
+        };
+        const std::string& model_str = !config.diffusion_model_path.empty()
+                                           ? config.diffusion_model_path
+                                           : config.model_path;
+        if (!model_str.empty()) {
+            const fs::path mdir = fs::u8path(model_str).parent_path();
+            const fs::path base = mdir.empty() ? fs::path(".") : mdir;
+            allow_optional_file(base / "steppe-wan21.safetensors");
+            allow_optional_file(base / "lffd-anime-face.safetensors");
+        }
+#ifdef __linux__
+        {
+            std::error_code ec;
+            fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+            if (!ec && !exe.empty()) {
+                allow_optional_file(exe.parent_path() / "lffd-anime-face.safetensors");
+            }
+        }
+#endif
+    }
     if (params.download.autodl.value_or(false)) {
         std::vector<fs::path> roots;
         for (const auto& root : policy.models)

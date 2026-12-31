@@ -640,17 +640,6 @@ namespace SteppeWanUpsampler {
                 LOG_ERROR("steppe wan upscaler is not loaded");
                 return {};
             }
-            // Allow env overrides for quick benchmarking
-            if (const char* env_hff = std::getenv("SD_STEPPE_HFF")) {
-                hff = std::strtof(env_hff, nullptr);
-            }
-            if (const char* env_g = std::getenv("SD_STEPPE_GUIDANCE")) {
-                guidance = std::strtof(env_g, nullptr);
-            }
-            if (const char* env_s = std::getenv("SD_STEPPE_SEED")) {
-                seed = std::strtoll(env_s, nullptr, 10);
-            }
-
             // Accept [W, H, 16, 1] or [W, H, 1, 16, 1]
             const bool is_5d = (latent.dim() == 5);
             int64_t W_lr     = latent.shape()[0];
@@ -672,21 +661,9 @@ namespace SteppeWanUpsampler {
 
             sd::Tensor<float> aligned = bilinear_2x_align_false(src_pad);
 
-            // Generate unit Gaussian noise (or load from file for exact PyTorch parity testing)
+            // Generate unit Gaussian noise
             sd::Tensor<float> noise({W_hr_pad, H_hr_pad, C, 1});
-            const char* noise_file = std::getenv("SD_STEPPE_NOISE_FILE");
-            bool loaded_noise      = false;
-            if (noise_file && *noise_file) {
-                std::ifstream ifs(noise_file, std::ios::binary);
-                if (ifs) {
-                    ifs.read(reinterpret_cast<char*>(noise.data()), static_cast<std::streamsize>(noise.numel() * sizeof(float)));
-                    if (ifs.gcount() == static_cast<std::streamsize>(noise.numel() * sizeof(float))) {
-                        loaded_noise = true;
-                        LOG_INFO("steppe wan upscaler: loaded noise from %s", noise_file);
-                    }
-                }
-            }
-            if (!loaded_noise) {
+            {
                 std::mt19937_64 rng(static_cast<uint64_t>(seed));
                 std::normal_distribution<float> dist(0.0f, NOISE_SCALE);
                 float* np = noise.data();
