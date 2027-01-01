@@ -181,6 +181,8 @@ protected:
     SDAttentionType attn_type = SDAttentionType::DEFAULT;
     // The caller retries capacity failures with less work, so they are not logged as errors.
     bool capacity_failure_recoverable = false;
+    size_t host_headroom_             = 0;
+    bool host_memory_short_           = false;
     bool requantize_to_i8             = false;
     float linear_scale                = 0.f;
     float conv_scale                  = 0.f;
@@ -336,6 +338,10 @@ public:
     void set_capacity_failure_recoverable(bool recoverable) {
         capacity_failure_recoverable = recoverable;
     }
+
+    // See sd::ComputeTask::host_headroom.
+    void set_host_headroom(size_t bytes) { host_headroom_ = bytes; }
+    bool host_memory_short() const { return host_memory_short_; }
 
     SDAttentionType attention_type() const {
         return attn_type;

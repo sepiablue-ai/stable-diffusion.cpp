@@ -117,7 +117,8 @@ namespace sd {
         return false;
     }
 
-    AllocStatus ComputeWorkspace::allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory) {
+    AllocStatus ComputeWorkspace::allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory,
+                                           const std::function<bool(size_t bytes)>& has_host_headroom) {
         GGML_ASSERT(!active_);
         const size_t capacity = static_cast<size_t>(ggml_graph_n_nodes(graph) + ggml_graph_n_leafs(graph)) + 8;
         if (scheduler_ == nullptr || capacity > scheduler_capacity_) {
@@ -147,6 +148,8 @@ namespace sd {
             }
         }
         if (ensure_host_memory && !ensure_host_memory(host_bytes, false))
+            return AllocStatus::AllocFailed;
+        if (has_host_headroom && !has_host_headroom(host_bytes))
             return AllocStatus::AllocFailed;
         ggml_backend_sched_reset(scheduler_);
         assign_nodes(scheduler_, graph);

@@ -51,7 +51,8 @@ namespace sd {
         void set_extra_backends(const std::vector<ggml_backend_t>& backends);
         bool prepare(const Measurement& measurement);
         bool release_excess(const Measurement& measurement);
-        AllocStatus allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory = {});
+        AllocStatus allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory = {},
+                             const std::function<bool(size_t bytes)>& has_host_headroom = {});
         Measurement measure(
             ggml_cgraph* graph,
             const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,

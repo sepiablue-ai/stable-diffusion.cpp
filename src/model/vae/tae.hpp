@@ -1004,6 +1004,10 @@ struct TinyVideoAutoEncoder : public VAE {
         return "taehv";
     }
 
+    bool can_halve_decode() const override {
+        return !sd_version_is_minimax_h3(version);
+    }
+
     bool supports_temporal_tiling(VAETemporalDirection direction) const override {
         return direction == VAETemporalDirection::DECODE && !sd_version_is_minimax_h3(version);
     }

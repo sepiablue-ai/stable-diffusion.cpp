@@ -30,6 +30,8 @@ namespace sd {
         bool no_return = false;
         // The caller retries capacity failures with less work, so they are not logged as errors.
         bool capacity_failure_recoverable = false;
+        // Not 0: give up before allocating when less host memory than the workspace and this many bytes is available.
+        size_t host_headroom = 0;
         std::function<bool()> read_outputs;
     };
 
@@ -38,6 +40,7 @@ namespace sd {
         Tensor<float> output;
         std::string device_memory_error;
         AllocStatus failure = AllocStatus::Failed;
+        bool host_memory_short = false;  // given up because of host_headroom
     };
 
     class ExecutionSession {

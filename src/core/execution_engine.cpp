@@ -15,6 +15,7 @@
 #include "core/segment_weight_pipeline.h"
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
+#include "weights/memory_budget.h"
 #include "weights/residency.h"
 
 std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
@@ -36,6 +37,7 @@ namespace sd {
         Tensor<float> output_;
         std::string device_memory_error_;
         AllocStatus failure_ = AllocStatus::Failed;
+        bool host_memory_short_ = false;
 
         using GraphCutPlan = ggml_graph_cut::Plan;
         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
@@ -84,7 +86,7 @@ namespace sd {
 
         ComputeResult run() {
             if (!execute_graph(task_.graph, task_.n_threads, task_.no_return, task_.read_outputs)) {
-                return {last_compute_status_, {}, std::move(device_memory_error_), failure_};
+                return {last_compute_status_, {}, std::move(device_memory_error_), failure_, host_memory_short_};
             }
             return {GGML_STATUS_SUCCESS, std::move(output_), {}, AllocStatus::Success};
         }
@@ -633,7 +635,9 @@ namespace sd {
             auto fail_segment   = [&](const char* phase) {
                 auto message = sd_format("%s segment %zu/%zu (%s) failed during %s", task_.description.c_str(),
                                          index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
-                if (task_.capacity_failure_recoverable && failure_ == AllocStatus::DeviceAllocFailed)
+                if (host_memory_short_)
+                    LOG_VERBOSE("%s", message.c_str());
+                else if (task_.capacity_failure_recoverable && failure_ == AllocStatus::DeviceAllocFailed)
                     LOG_INFO("%s", message.c_str());
                 else
                     LOG_ERROR("%s", message.c_str());
@@ -779,9 +783,24 @@ namespace sd {
 #endif
                 return manager == nullptr || manager->residency().ensure_host_memory(bytes, weights.params(index), device_commit, require_available);
             };
+            std::function<bool(size_t)> has_host_headroom;
+            if (task_.host_headroom != 0 && sd_backend_is_cpu(session_.backend_)) {
+                has_host_headroom = [&](size_t bytes) {
+                    const auto available = weights::available_host_memory().available_bytes();
+                    // Unknown: go on as before.
+                    if (available < 0 || static_cast<uint64_t>(available) >= add_bytes(bytes, task_.host_headroom)) {
+                        return true;
+                    }
+                    host_memory_short_ = true;
+                    LOG_INFO("%s needs %.0f MB of working memory, %.0f MB is available (wanted: %.0f MB more than needed)",
+                             task_.description.c_str(), bytes / (1024.0 * 1024.0), available / (1024.0 * 1024.0),
+                             task_.host_headroom / (1024.0 * 1024.0));
+                    return false;
+                };
+            }
             const auto allocated = session_.workspace_.allocate(
                 segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); },
-                ensure_host_memory);
+                ensure_host_memory, has_host_headroom);
             if (allocated != AllocStatus::Success) {
                 record_failure(allocated);
                 return fail_segment("workspace allocation");

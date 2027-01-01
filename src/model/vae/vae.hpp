@@ -186,6 +186,9 @@ public:
 
     virtual int get_encoder_output_channels(int input_channels) = 0;
 
+    // Whether a picture may be decoded in two halves when host memory is short. Only for decoders without global layers.
+    virtual bool can_halve_decode() const { return false; }
+
     bool can_temporal_tile_decode() const {
         return supports_temporal_tiling(VAETemporalDirection::DECODE);
     }
@@ -353,6 +356,26 @@ public:
         sd::Tensor<float> input = x;
         sd::Tensor<float> output;
 
+        if (!tiling_params.enabled) {
+            // The whole picture at once, unless this takes more host memory than there is: then an upper and a lower half.
+            constexpr size_t headroom = size_t(100) << 20;
+            const bool may_halve      = can_halve_decode() && (input.dim() < 5 || input.shape()[2] == 1) && input.shape()[1] >= 16;
+            set_host_headroom(may_halve ? headroom : 0);
+            output = compute_with_temporal_tiling(n_threads,
+                                                  input,
+                                                  VAETemporalDirection::DECODE,
+                                                  tiling_params);
+            set_host_headroom(0);
+            if (output.empty() && may_halve && host_memory_short()) {
+                LOG_INFO("VAE decode: host memory is short, decoding in 2 parts (as --vae-tiling --vae-relative-tile-size 1x2 --vae-tile-overlap 0.25)");
+                tiling_params.enabled        = true;
+                tiling_params.tile_size_w    = 0;
+                tiling_params.tile_size_h    = 0;
+                tiling_params.rel_size_w     = 1.0f;
+                tiling_params.rel_size_h     = 2.0f;
+                tiling_params.target_overlap = 0.25f;
+            }
+        }
         if (tiling_params.enabled) {
             const int scale_factor = get_scale_factor();
             int64_t W              = input.shape()[0] * scale_factor;
@@ -381,11 +404,6 @@ public:
                 tiling_params,
                 "vae decode compute failed while processing a tile",
                 silent);
-        } else {
-            output = compute_with_temporal_tiling(n_threads,
-                                                  input,
-                                                  VAETemporalDirection::DECODE,
-                                                  tiling_params);
         }
 
         if (auto_end) {
