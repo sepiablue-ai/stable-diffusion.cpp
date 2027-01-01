@@ -274,8 +274,23 @@ namespace Anima {
                     const std::string base = sr->name + "." + std::to_string(snapref->block);
                     auto keep              = [&](ggml_tensor* t, const char* part) {
                         auto flat = ggml_reshape_2d(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, t), num_heads * head_dim, L_k);
+                        const std::string key = base + "." + part;
+                        if (sr->record_files && sr->record_keys && ctx->graph != nullptr) {
+                            auto pos = sr->record_files->find(key);
+                            if (pos != sr->record_files->end() && pos->second->type == sr->type &&
+                                pos->second->ne[0] == flat->ne[0] && pos->second->ne[1] == flat->ne[1] &&
+                                ggml_is_contiguous(pos->second)) {
+                                // ggml_cpy performs the same F32->F16 conversion as
+                                // ggml_cast but uses preallocated file-backed output.
+                                auto copy = ggml_cpy(ctx->ggml_ctx, flat, pos->second);
+                                ggml_set_output(copy);
+                                ctx->expand_graph(copy);
+                                sr->record_keys->insert(key);
+                                return;
+                            }
+                        }
                         auto copy = ggml_cast(ctx->ggml_ctx, flat, sr->type);
-                        ctx->persist_cache_tensor(base + "." + part, copy);
+                        ctx->persist_cache_tensor(key, copy);
                     };
                     keep(k4, "k");  // before RoPE, so that it does not depend on the size of the image
                     keep(v4, "v");
@@ -1169,10 +1184,74 @@ namespace Anima {
                 run.image_pe        = &ref_pes.back();
                 auto zero_t         = sd::Tensor<float>::from_vector({0.f});
                 static const std::vector<sd::Tensor<float>> no_refs;
-                auto rec            = compute(n_threads, ref, zero_t,
-                                              tensor_or_empty(sp.context), tensor_or_empty(sp.t5_ids), tensor_or_empty(sp.t5_weights),
-                                              no_refs, &run);
-                if (rec.empty() || !snapref_has_cache(ref_name, hp * wp)) {
+
+                // Scope the prototype to a single CPU reference without raw
+                // debugging; fallback to the original recording path on error.
+                std::unique_ptr<SnapRefFile> direct;
+                std::map<std::string, ggml_tensor*> direct_tensors;
+                std::set<std::string> direct_keys;
+                const char* direct_flag = getenv("SD_SNAPREF_DIRECT_CAPTURE");
+                if (use_files && refs.size() == 1 && sd_backend_is_cpu(runtime_backend) &&
+                    run.attn.type == GGML_TYPE_F16 && (direct_flag == nullptr || std::string(direct_flag) != "0") &&
+                    !getenv("SD_SNAPREF_DUMP")) {
+                    try {
+                        direct = std::make_unique<SnapRefFile>();
+                        if (!direct->create_direct(file, sp.cache_id, ref_name, int(config.num_layers),
+                                                   kv_dim, hp * wp, direct_tensors) ||
+                            std::any_of(direct_tensors.begin(), direct_tensors.end(), [&](const auto& kv) {
+                                return snapref_file_kv_.count(kv.first) != 0;
+                            })) {
+                            direct.reset();
+                            direct_tensors.clear();
+                        }
+                    } catch (const std::bad_alloc&) {
+                        direct.reset();
+                        direct_tensors.clear();
+                    }
+                    if (direct) {
+                        run.attn.record_files = &direct_tensors;
+                        run.attn.record_keys = &direct_keys;
+                    }
+                }
+
+                auto record = [&]() {
+                    return compute(n_threads, ref, zero_t, tensor_or_empty(sp.context),
+                                   tensor_or_empty(sp.t5_ids), tensor_or_empty(sp.t5_weights), no_refs, &run);
+                };
+                auto finish_direct_record = [&]() {
+                    run.attn.record_files = nullptr;
+                    run.attn.record_keys = nullptr;
+                    runner_end();  // no graph/workspace may retain a writable mapping
+                };
+                auto rec = [&]() {
+                    try {
+                        return record();
+                    } catch (...) {
+                        if (direct) finish_direct_record();
+                        throw;
+                    }
+                }();
+                bool direct_saved = false;
+                if (direct) {
+                    finish_direct_record();  // before read-only protection or unmapping
+                    if (!rec.empty() && direct_keys.size() == size_t(config.num_layers) * 2 &&
+                        direct_keys.size() == direct_tensors.size() &&
+                        !snapref_files_.count(ref_name) && direct->commit_direct(file)) {
+                        LOG_INFO("SnapRef: directly recorded %zu tensors into %s", direct_keys.size(), file.c_str());
+                        // Own the mapping before transferring its pointers. With
+                        // prechecked disjoint keys, merge transfers map nodes
+                        // without allocating or replacing any existing pointer.
+                        snapref_files_.emplace(ref_name, std::move(direct));
+                        snapref_file_kv_.merge(direct_tensors);
+                        direct_saved = true;
+                    } else {
+                        LOG_WARN("SnapRef: direct capture incomplete, retrying original reference path");
+                        direct.reset();
+                        direct_tensors.clear();
+                        rec = record();
+                    }
+                }
+                if (rec.empty() || (!direct_saved && !snapref_has_cache(ref_name, hp * wp))) {
                     LOG_ERROR("SnapRef: the reference pass failed");
                     return {};
                 }
@@ -1202,7 +1281,7 @@ namespace Anima {
                 }
                 LOG_INFO("SnapRef: reference %zu encoded (%lldx%lld latent, %lld tokens) in %.2fs", r,
                          (long long)rw, (long long)rh, (long long)(hp * wp), (ggml_time_ms() - t0) / 1000.0);
-                if (use_files) {
+                if (use_files && !direct_saved) {
                     const bool saved = SnapRefFile::save(file, sp.cache_id, int(config.num_layers), kv_dim, hp * wp, [&](const std::string& part) {
                         return get_cache_tensor_by_name(ref_name + "." + part);
                     });

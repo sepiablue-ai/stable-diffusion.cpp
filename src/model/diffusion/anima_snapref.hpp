@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <set>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -31,6 +33,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 #endif
 
@@ -65,6 +69,10 @@ namespace Anima {
         std::vector<std::string> ref_names;  // ATTEND: cache prefix of every reference, in order
         std::vector<ggml_tensor*> ref_pe;    // ATTEND: RoPE of every reference (K is kept without it, so that it fits any size)
         const std::map<std::string, ggml_tensor*>* files = nullptr;  // ATTEND: K/V mapped from files, by cache name
+        // Experimental RECORD destinations: already allocated in the canonical
+        // cache layout, and owned by the reference pass until successful commit.
+        const std::map<std::string, ggml_tensor*>* record_files = nullptr;
+        std::set<std::string>* record_keys = nullptr;
         ggml_type type     = GGML_TYPE_F16;
         ggml_tensor* mask  = nullptr;  // ATTEND: additive key bias [n_kv, 1] (log strength on the reference keys), or null
     };
@@ -95,6 +103,7 @@ namespace Anima {
         ggml_backend_buffer_t buffer_ = nullptr;
         void* map_                    = nullptr;
         size_t size_                  = 0;
+        std::string temporary_;
 
     public:
         static constexpr size_t HEADER = 4096;
@@ -106,6 +115,7 @@ namespace Anima {
             if (ctx_) ggml_free(ctx_);
 #if defined(__linux__)
             if (map_) munmap(map_, size_);
+            if (!temporary_.empty()) remove(temporary_.c_str());
 #endif
         }
         size_t bytes() const { return size_; }
@@ -150,6 +160,82 @@ namespace Anima {
             }
             return true;
 #else
+            return false;
+#endif
+        }
+
+        // Create a single private staging file in the exact canonical layout.
+        // All graph destinations remain backed by this mapping. Never publish
+        // until the reference graph has succeeded and all outputs were scheduled.
+        bool create_direct(const std::string& path, const std::string& id,
+                           const std::string& name, int layers, int64_t dim, int64_t len,
+                           std::map<std::string, ggml_tensor*>& out) {
+#if defined(__linux__)
+            if (ctx_ || buffer_ || map_ || !temporary_.empty() || !out.empty() ||
+                layers <= 0 || layers > 64 || dim <= 0 || dim > 65536 || len <= 0 || len > 65536)
+                return false;
+            // Bound the 64-bit product before narrowing even on 32-bit Linux.
+            constexpr uint64_t cap = uint64_t(256) << 20;
+            const uint64_t part64 = uint64_t(dim) * uint64_t(len) * sizeof(ggml_fp16_t);
+            if (!part64 || part64 > (cap - HEADER) / (2 * uint64_t(layers))) return false;
+            const size_t part = static_cast<size_t>(part64);
+            const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+            if (alignment == 0 || HEADER % alignment || part % alignment) return false;
+            const size_t want = HEADER + part * 2 * size_t(layers);
+            // Allocate the path string before opening the fd. mkstemp makes an
+            // exclusive private file; on failure no path is ours to unlink.
+            temporary_ = path + ".tmpXXXXXX";
+            const int fd = mkstemp(temporary_.data());
+            if (fd < 0) {
+                temporary_.clear();
+                return false;
+            }
+            struct statfs filesystem;
+            // Inspect the actual opened file, not the suggested cache directory.
+            if (fstatfs(fd, &filesystem) != 0 || filesystem.f_type == TMPFS_MAGIC ||
+                filesystem.f_type == RAMFS_MAGIC ||
+                posix_fallocate(fd, 0, static_cast<off_t>(want)) != 0) {
+                close(fd);
+                return false;
+            }
+            void* p = mmap(nullptr, want, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            close(fd);
+            if (p == MAP_FAILED) return false;
+            map_ = p;
+            size_ = want;
+            const auto h = header(id, layers, dim, len);
+            memcpy(p, h.data(), HEADER);
+            auto* base = static_cast<uint8_t*>(p) + HEADER;
+            ctx_ = ggml_init({ggml_tensor_overhead() * (size_t(layers) * 2 + 8), nullptr, true});
+            buffer_ = ggml_backend_cpu_buffer_from_ptr(base, want - HEADER);
+            if (!ctx_ || !buffer_) return false;
+            std::map<std::string, ggml_tensor*> destinations;
+            size_t pos = 0;
+            for (int b = 0; b < layers; ++b) {
+                for (const char* suffix : {".k", ".v"}) {
+                    auto* t = ggml_new_tensor_2d(ctx_, GGML_TYPE_F16, dim, len);
+                    if (!t || ggml_backend_tensor_alloc(buffer_, t, base + pos) != GGML_STATUS_SUCCESS) return false;
+                    destinations.emplace(name + "." + std::to_string(b) + suffix, t);
+                    pos += part;
+                }
+            }
+            out.swap(destinations);  // no partial pointers escape on failure
+            return true;
+#else
+            (void) path; (void) id; (void) name; (void) layers; (void) dim; (void) len; (void) out;
+            return false;
+#endif
+        }
+
+        bool commit_direct(const std::string& path) {
+#if defined(__linux__)
+            if (temporary_.empty() || !map_ || msync(map_, size_, MS_SYNC) != 0 ||
+                mprotect(map_, size_, PROT_READ) != 0) return false;
+            if (rename(temporary_.c_str(), path.c_str()) != 0) return false;
+            temporary_.clear();
+            return true;
+#else
+            (void) path;
             return false;
 #endif
         }
