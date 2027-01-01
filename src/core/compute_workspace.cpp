@@ -56,8 +56,10 @@ namespace sd {
         // Round up ggml's 30 split inputs and two tensor copies per graph node.
         const auto per_node    = 64 * ggml_tensor_overhead();
         const auto graph_bytes = ggml_graph_overhead_custom(graph_size, false);
+        // An upper bound of address space, of which a CPU graph touches a small part: there a shortage is only reported.
+        const bool cpu_only = sd_backend_is_cpu(backend_) && extra_backends_.empty();
         if (graph_size > (std::numeric_limits<size_t>::max() - graph_bytes) / per_node ||
-            (ensure_host_memory && !ensure_host_memory(graph_size * per_node + graph_bytes, true)))
+            (ensure_host_memory && !ensure_host_memory(graph_size * per_node + graph_bytes, !cpu_only)))
             return nullptr;
         std::vector<ggml_backend_t> backends{backend_};
         backends.insert(backends.end(), extra_backends_.begin(), extra_backends_.end());
